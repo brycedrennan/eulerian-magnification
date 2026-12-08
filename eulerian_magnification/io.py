@@ -22,7 +22,7 @@ def _load_video(video_filename):
     capture = cv2.VideoCapture(video_filename)
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     width, height = get_capture_dimensions(capture)
-    fps = int(capture.get(cv2.CAP_PROP_FPS))
+    fps = capture.get(cv2.CAP_PROP_FPS)
     x = 0
     vid_frames = numpy.zeros((frame_count, height, width, 3), dtype="uint8")
     while capture.isOpened():

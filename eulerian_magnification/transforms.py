@@ -1,5 +1,4 @@
 import numpy as np
-import scipy
 
 
 def uint8_to_float(img):
@@ -9,9 +8,7 @@ def uint8_to_float(img):
 
 
 def float_to_uint8(img):
-    result = np.ndarray(shape=img.shape, dtype="uint8")
-    result[:] = img * 255
-    return result
+    return (np.clip(img, 0, 1) * 255).round().astype("uint8")
 
 
 def float_to_int8(img):
@@ -23,18 +20,12 @@ def float_to_int8(img):
 def temporal_bandpass_filter(
     data, fps, freq_min=0.833, freq_max=1, axis=0, amplification_factor=1
 ):
-    print(
-        "Applying bandpass between " + str(freq_min) + " and " + str(freq_max) + " Hz"
-    )
-    fft = scipy.fftpack.rfft(data, axis=axis)
-    frequencies = scipy.fftpack.fftfreq(data.shape[0], d=1.0 / fps)
-    bound_low = (np.abs(frequencies - freq_min)).argmin()
-    bound_high = (np.abs(frequencies - freq_max)).argmin()
-    fft[:bound_low] = 0
-    fft[bound_high:-bound_high] = 0
-    fft[-bound_low:] = 0
-
-    result = np.ndarray(shape=data.shape, dtype="float")
-    result[:] = scipy.fftpack.ifft(fft, axis=0)
-    result *= amplification_factor
-    return result
+    """Keep only frequencies in [freq_min, freq_max] Hz along `axis` (ideal filter)."""
+    n = data.shape[axis]
+    fft = np.fft.rfft(data, axis=axis)
+    frequencies = np.fft.rfftfreq(n, d=1.0 / fps)
+    outside = (frequencies < freq_min) | (frequencies > freq_max)
+    index = [slice(None)] * data.ndim
+    index[axis] = outside
+    fft[tuple(index)] = 0
+    return np.fft.irfft(fft, n=n, axis=axis) * amplification_factor
