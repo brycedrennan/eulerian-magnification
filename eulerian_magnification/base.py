@@ -4,10 +4,12 @@ import numpy as np
 
 from eulerian_magnification.io import read_video, write_video
 from eulerian_magnification.linear import magnify_color, magnify_motion
+from eulerian_magnification.riesz import magnify_riesz
 
 METHODS = {
     "motion": magnify_motion,
     "color": magnify_color,
+    "riesz": magnify_riesz,
 }
 
 
@@ -17,7 +19,7 @@ def magnify_video(
     freq_min: float,
     freq_max: float,
     amplification: float,
-    method: str = "motion",
+    method: str = "riesz",
     **options,
 ) -> int:
     """Magnify `src` into `dst`, one frame at a time. Returns the number of frames written."""

@@ -22,8 +22,8 @@ algorithm may help.  Some excellent videos sources can be found here: http://peo
 
     import eulerian_magnification as em
 
-    # breathing: amplify motion between 0.4 and 3 Hz by 10x
-    em.magnify_video("baby.mp4", "baby_magnified.avi", freq_min=0.4, freq_max=3, amplification=10)
+    # breathing: amplify motion between 0.4 and 3 Hz by 20x
+    em.magnify_video("baby.mp4", "baby_magnified.avi", freq_min=0.4, freq_max=3, amplification=20)
 
     # pulse: amplify color changes near the heart rate
     em.magnify_video("face.mp4", "face_magnified.avi", 50 / 60, 60 / 60, 50, method="color")
@@ -32,12 +32,15 @@ Videos are processed one frame at a time, so memory use stays small no matter ho
 `freq_min` and `freq_max` are in hertz and must be below half the frame rate.
 
 Methods:
+ - `riesz` (default): phase-based magnification with Riesz pyramids (Wadhwa et al. 2014). Moves edges instead of
+   brightening/darkening them, so it adds far less noise and holds up at higher amplification. Luminance only.
+   Options: `levels`, `sigma` (spatial smoothing of the phase), `order`.
  - `motion`: linear Eulerian magnification on a Laplacian pyramid (Wu et al. 2012). Options: `wavelength_cutoff`
    (amplify fine detail less, to avoid artifacts), `chroma_attenuation`, `levels`, `order` (filter sharpness).
  - `color`: amplifies brightness/color changes in a blurred copy of the video, for things like pulse. Options: `level`
    (how much to blur), `chroma_attenuation`, `order`.
 
-The generators `magnify_motion` and `magnify_color` take any iterable of uint8 BGR frames, so you can feed them from
+The generators `magnify_riesz`, `magnify_motion` and `magnify_color` take any iterable of uint8 BGR frames, so you can feed them from
 a camera too.
 
 To find the frequency you want, plot the brightness spectrum of a region:
