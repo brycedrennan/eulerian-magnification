@@ -1,8 +1,8 @@
-"""Phase-based video magnification with Riesz pyramids (Wadhwa et al. 2014), streamed.
+"""Motion magnification by phase: Riesz pyramids (Wadhwa et al. 2014), streamed.
 
 Motion shows up as a shift in the local phase of each pyramid band. Amplifying the
-band-passed phase (instead of the intensity, as the linear method does) moves
-edges without amplifying noise, and holds up at much larger amplification.
+band-passed phase (rather than intensity, as the original 2012 linear method did)
+moves edges without amplifying noise, and holds up at much larger amplification.
 
 http://people.csail.mit.edu/nwadhwa/riesz-pyramid/
 """
@@ -14,13 +14,13 @@ import cv2
 import numpy as np
 import scipy.fft
 
+from eulerian_magnification.color import from_yiq, to_yiq
 from eulerian_magnification.filters import Bandpass
 from eulerian_magnification.pyramid import (
     build_laplacian,
     collapse_laplacian,
     default_levels,
 )
-from eulerian_magnification.transforms import from_yiq, to_yiq
 
 _EPS = 1e-9
 
@@ -97,7 +97,7 @@ class _Level:
         return np.cos(mag) * r - sin_over_mag * (pc * x + ps * y)
 
 
-def magnify_riesz(
+def magnify_motion(
     frames: Iterable[np.ndarray],
     fps: float,
     freq_min: float,

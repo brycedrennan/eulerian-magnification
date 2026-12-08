@@ -1,0 +1,91 @@
+from collections.abc import Iterable, Iterator
+from pathlib import Path
+from typing import Literal
+
+import cv2
+import numpy as np
+
+from eulerian_magnification.color import magnify_color, to_yiq
+from eulerian_magnification.io import read_video, write_video
+from eulerian_magnification.motion import magnify_motion
+
+Mode = Literal["motion", "color"]
+_MODES = {"motion": magnify_motion, "color": magnify_color}
+
+
+def magnify_frames(
+    frames: Iterable[np.ndarray],
+    fps: float,
+    freq: tuple[float, float],
+    amplification: float | None = None,
+    mode: Mode = "motion",
+    **options,
+) -> Iterator[np.ndarray]:
+    """Magnify changes between `freq[0]` and `freq[1]` Hz. uint8 BGR frames in and out, lazily.
+
+    mode="motion" makes small movements bigger (default amplification 20; options:
+    `levels`, `sigma`, `order`). mode="color" makes small color changes like a pulse
+    visible (default amplification 50; options: `level`, `chroma_attenuation`, `order`).
+    """
+    if mode not in _MODES:
+        raise ValueError(f"mode must be one of {list(_MODES)}, got {mode!r}")
+    if amplification is not None:
+        options["amplification"] = amplification
+    return _MODES[mode](frames, fps, *freq, **options)
+
+
+def magnify(
+    src: str | Path,
+    dst: str | Path,
+    freq: tuple[float, float],
+    amplification: float | None = None,
+    mode: Mode = "motion",
+    **options,
+) -> int:
+    """Magnify video file `src` into `dst` (see `magnify_frames`). Returns frames written."""
+    fps, frames = read_video(src)
+    return write_video(
+        dst, fps, magnify_frames(frames, fps, freq, amplification, mode, **options)
+    )
+
+
+def find_frequencies(
+    src: str | Path,
+    region: tuple[int, int, int, int] | None = None,
+    min_freq: float = 0.2,
+    top: int = 5,
+) -> list[tuple[float, float]]:
+    """Strongest repeating changes in a video, as (hz, relative strength), strongest first.
+
+    Use it to choose `freq` for `magnify`. `region` is (x, y, width, height) to look at
+    one area. Frequencies below `min_freq` (slow drift, lighting changes) are ignored.
+    """
+    fps, frames = read_video(src)
+    small = []
+    for frame in frames:
+        if region:
+            x, y, w, h = region
+            frame = frame[y : y + h, x : x + w]
+        luma = to_yiq(frame)[..., 0]
+        while luma.shape[1] > 64:
+            luma = cv2.pyrDown(luma)
+        small.append(luma)
+    if len(small) < 2:
+        raise ValueError(f"need at least 2 frames, got {len(small)}")
+
+    # Power spectrum of every (downsampled) pixel over time, summed: catches motion at
+    # edges as well as overall brightness changes.
+    pixels = np.stack(small).reshape(len(small), -1)
+    power = (np.abs(np.fft.rfft(pixels - pixels.mean(0), axis=0)) ** 2).sum(1)
+    freqs = np.fft.rfftfreq(len(small), 1 / fps)
+
+    usable = freqs >= min_freq
+    peaks = [
+        i
+        for i in np.flatnonzero(usable)
+        if power[i] >= power[max(i - 1, 0)]
+        and power[i] >= power[min(i + 1, len(power) - 1)]
+    ]
+    peaks.sort(key=lambda i: power[i], reverse=True)
+    strongest = power[peaks[0]] if peaks else 1
+    return [(float(freqs[i]), float(power[i] / strongest)) for i in peaks[:top]]

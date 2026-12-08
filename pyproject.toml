@@ -13,10 +13,16 @@ license-files = ["LICENSE.txt"]
 keywords = ["eulerian magnification", "opencv", "motion amplification", "video"]
 requires-python = ">=3.12"
 dependencies = [
-    "matplotlib",
     "numpy",
     "scipy",
+    "typer>=0.29.3",
 ]
+
+[project.optional-dependencies]
+opencv = ["opencv-python-headless"]
+
+[project.scripts]
+eulerian-magnify = "eulerian_magnification.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/brycedrennan/eulerian-magnification"
@@ -24,7 +30,7 @@ Homepage = "https://github.com/brycedrennan/eulerian-magnification"
 [dependency-groups]
 dev = [
     "coverage",
-    "opencv-python-headless",
+    "opencv-python-headless>=5.1.0.95",
     "pytest",
     "pytest-randomly",
     "pytest-sugar",

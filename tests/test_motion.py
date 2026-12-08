@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from eulerian_magnification.riesz import magnify_riesz, riesz
+from eulerian_magnification.motion import magnify_motion, riesz
 from tests.base import FPS, FRAMES, motion_amplitude, wobbling_blob
 
 H, W = 64, 128
@@ -39,17 +39,17 @@ def test_riesz_of_cosine_is_sine():
 def test_shifts_stripes_by_one_plus_amplification():
     before = _stripe_shift(_stripes(8, 0.2, 1.0), 8, 1.0)
     after = _stripe_shift(
-        magnify_riesz(_stripes(8, 0.2, 1.0), FPS, 0.5, 2.0, 10), 8, 1.0
+        magnify_motion(_stripes(8, 0.2, 1.0), FPS, 0.5, 2.0, 10), 8, 1.0
     )
     assert after / before == pytest.approx(11, rel=0.1)
 
 
 def test_amplifies_blob_motion_in_band_only():
     in_band = motion_amplitude(
-        magnify_riesz(wobbling_blob(1.0), FPS, 0.5, 2.0, 10), 1.0
+        magnify_motion(wobbling_blob(1.0), FPS, 0.5, 2.0, 10), 1.0
     )
     out_band = motion_amplitude(
-        magnify_riesz(wobbling_blob(5.0), FPS, 0.5, 2.0, 10), 5.0
+        magnify_motion(wobbling_blob(5.0), FPS, 0.5, 2.0, 10), 5.0
     )
     assert in_band > 3 * motion_amplitude(wobbling_blob(1.0), 1.0)
     assert out_band < 2 * motion_amplitude(wobbling_blob(5.0), 5.0)
@@ -57,5 +57,5 @@ def test_amplifies_blob_motion_in_band_only():
 
 def test_static_video_is_unchanged():
     frame = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
-    for out in magnify_riesz([frame] * 10, FPS, 0.5, 2.0, 50):
+    for out in magnify_motion([frame] * 10, FPS, 0.5, 2.0, 50):
         assert np.abs(out.astype(int) - frame).max() <= 1

@@ -48,9 +48,3 @@ def write_video(path: str | Path, fps: float, frames: Iterable[np.ndarray]) -> i
         if writer is not None:
             writer.release()
     return count
-
-
-def load_video_float(path: str | Path) -> tuple[np.ndarray, float]:
-    """Load a whole video into memory as float [0, 1] BGR. Prefer `read_video` for long videos."""
-    fps, frames = read_video(path)
-    return np.stack(list(frames)).astype(np.float32) / 255, fps
