@@ -3,9 +3,8 @@
 Videos and frequency bands: http://people.csail.mit.edu/mrub/vidmag/
 """
 
+import urllib.request
 from pathlib import Path
-
-import requests
 
 import eulerian_magnification as em
 
@@ -31,9 +30,8 @@ def download(name: str) -> Path:
     if not path.exists():
         print(f"Downloading {name}")
         VIDEOS_DIR.mkdir(exist_ok=True)
-        response = requests.get(f"{SOURCE_URL}{name}.mp4", timeout=120)
-        response.raise_for_status()
-        path.write_bytes(response.content)
+        with urllib.request.urlopen(f"{SOURCE_URL}{name}.mp4", timeout=120) as response:
+            path.write_bytes(response.read())
     return path
 
 

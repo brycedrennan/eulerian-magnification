@@ -1,10 +1,10 @@
 import hashlib
 import tempfile
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
-import requests
 
 TEST_DATA_PATH = Path(tempfile.gettempdir()) / "eulerian-magnification"
 TEST_DATA_URL = "https://s3-us-west-1.amazonaws.com/eulerian-magnify/"
@@ -43,7 +43,6 @@ def get_test_media_filepath(filename: str) -> Path:
     )
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
-        response = requests.get(url, timeout=60)
-        response.raise_for_status()
-        path.write_bytes(response.content)
+        with urllib.request.urlopen(url, timeout=60) as response:
+            path.write_bytes(response.read())
     return path

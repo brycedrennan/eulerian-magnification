@@ -29,12 +29,10 @@ Homepage = "https://github.com/brycedrennan/eulerian-magnification"
 
 [dependency-groups]
 dev = [
-    "coverage",
     "opencv-python-headless>=5.1.0.95",
     "pytest",
     "pytest-randomly",
     "pytest-sugar",
-    "requests",
     "ruff",
     "ty",
 ]
