@@ -49,3 +49,5 @@ MANIFEST
 .direnv
 eulerian_magnification.egg-info
 dist
+.venv
+__pycache__

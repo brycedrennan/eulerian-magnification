@@ -1,9 +1,14 @@
 from eulerian_magnification.base import show_frequencies
-from eulerian_magnification.io import _load_video, play_vid_data, load_image, load_video_float
-from eulerian_magnification.transforms import uint8_to_float, float_to_uint8
+from eulerian_magnification.io import (
+    _load_video,
+    load_image,
+    load_video_float,
+    play_vid_data,
+)
+from eulerian_magnification.transforms import float_to_uint8, uint8_to_float
 from tests.base import DISPLAY_RESULTS
 
-from .base import get_test_media_filepath, TEST_VIDEO_NAME, TEST_IMAGE_NAME
+from .base import TEST_IMAGE_NAME, TEST_VIDEO_NAME, get_test_media_filepath
 
 
 def test_uint8_to_float_and_back():
@@ -16,7 +21,7 @@ def test_uint8_to_float_and_back():
 
 
 def test_uint8_to_float_and_back_for_video():
-    vid_data, fps = _load_video(get_test_media_filepath(TEST_VIDEO_NAME))
+    vid_data, _fps = _load_video(get_test_media_filepath(TEST_VIDEO_NAME))
     vid_float = uint8_to_float(vid_data)
     vid_unit8 = float_to_uint8(vid_float)
     vid_diff = vid_data - vid_unit8

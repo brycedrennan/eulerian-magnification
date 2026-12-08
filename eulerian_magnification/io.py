@@ -3,7 +3,7 @@ import os
 import cv2
 import numpy
 
-from eulerian_magnification.transforms import uint8_to_float, float_to_uint8
+from eulerian_magnification.transforms import float_to_uint8, uint8_to_float
 
 
 def load_image(img_path):
@@ -17,14 +17,14 @@ def _load_video(video_filename):
     video_filename = str(video_filename)
     print("Loading " + video_filename)
     if not os.path.isfile(video_filename):
-        raise Exception("File Not Found: %s" % video_filename)
+        raise FileNotFoundError(video_filename)
     # noinspection PyArgumentList
     capture = cv2.VideoCapture(video_filename)
     frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
     width, height = get_capture_dimensions(capture)
     fps = int(capture.get(cv2.CAP_PROP_FPS))
     x = 0
-    vid_frames = numpy.zeros((frame_count, height, width, 3), dtype='uint8')
+    vid_frames = numpy.zeros((frame_count, height, width, 3), dtype="uint8")
     while capture.isOpened():
         ret, frame = capture.read()
         if not ret:
@@ -50,7 +50,7 @@ def get_capture_dimensions(capture):
 
 
 def play_video(video_filename):
-    orig_vid, fps = load_video_float(video_filename)
+    orig_vid, _fps = load_video_float(video_filename)
     play_vid_data(orig_vid)
 
 
@@ -59,9 +59,9 @@ def play_pyramid(pyramid):
     while True:
         try:
             for level, vid in enumerate(pyramid):
-                cv2.imshow('Level %i' % level, vid[i])
+                cv2.imshow(f"Level {level}", vid[i])
             i += 1
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+            if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
         except IndexError:
             break
@@ -71,13 +71,15 @@ def play_vid_data(frames):
     play_pyramid([frames])
 
 
-def save_video(video, fps, save_filename='media/output.avi'):
+def save_video(video, fps, save_filename="media/output.avi"):
     """Save a video to disk"""
     # fourcc = cv2.CAP_PROP_FOURCC('M', 'J', 'P', 'G')
     print(save_filename)
     video = float_to_uint8(video)
-    fourcc = cv2.VideoWriter_fourcc(*'MJPG')
-    writer = cv2.VideoWriter(save_filename, fourcc, fps, (video.shape[2], video.shape[1]), 1)
-    for x in range(0, video.shape[0]):
+    fourcc = cv2.VideoWriter.fourcc(*"MJPG")
+    writer = cv2.VideoWriter(
+        save_filename, fourcc, fps, (video.shape[2], video.shape[1]), True
+    )
+    for x in range(video.shape[0]):
         res = cv2.convertScaleAbs(video[x])
         writer.write(res)

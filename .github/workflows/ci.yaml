@@ -1,0 +1,65 @@
+name: Python Checks
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+jobs:
+  autoformat:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv pip install $(uv export --no-hashes --locked | grep '^ruff==')
+    - run: uv run --locked --no-sync -- ruff format . --check
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv pip install $(uv export --no-hashes --locked | grep '^ruff==')
+    - run: uv run --locked --no-sync -- ruff check . --output-format=github
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: pyproject.toml
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv sync --locked --all-extras
+    - name: Typecheck
+      run: uv run --locked -- ty check --output-format=github
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+    - uses: astral-sh/setup-uv@v10
+      with:
+        enable-cache: false
+    - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
+    - run: uv sync --locked --all-extras
+    - name: Test with python ${{ matrix.python-version }}
+      run: uv run --locked --all-extras -- pytest

@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=80", "setuptools-scm>=9"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eulerian-magnification"
+dynamic = ["version"]
+description = "Amplify tiny movements in video."
+readme = "README.md"
+authors = [{ name = "Bryce Drennan", email = "eulerian-magnify@brycedrennan.com" }]
+license = "MIT"
+license-files = ["LICENSE.txt"]
+keywords = ["eulerian magnification", "opencv", "motion amplification", "video"]
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "scipy",
+]
+
+[project.urls]
+Homepage = "https://github.com/brycedrennan/eulerian-magnification"
+
+[dependency-groups]
+dev = [
+    "coverage",
+    "opencv-python-headless",
+    "pytest",
+    "pytest-randomly",
+    "pytest-sugar",
+    "requests",
+    "ruff",
+    "ty",
+]
+
+[tool.setuptools]
+packages = ["eulerian_magnification"]
+
+[tool.setuptools_scm]
+
+[tool.pytest]
+addopts = ["-s", "--tb=short", "-v", "--durations=10"]
+norecursedirs = ["build", "dist"]
+
+[tool.ty.terminal]
+output-format = "concise"
+
+[tool.ruff.lint]
+extend-ignore = [
+    "E501",
+    "G004",
+    "ISC001",
+    "PT011",
+    "RET504",
+    "SIM114",
+    "TC002", "TC003",
+    "TRY003", "TRY400", "TRY401",
+    "RUF012", "RUF100"
+]

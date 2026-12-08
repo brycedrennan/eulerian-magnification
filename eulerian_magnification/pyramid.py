@@ -1,5 +1,5 @@
-import numpy
 import cv2
+import numpy
 
 
 def create_gaussian_image_pyramid(image, pyramid_levels):
@@ -17,7 +17,9 @@ def create_laplacian_image_pyramid(image, pyramid_levels):
     gauss_pyramid = create_gaussian_image_pyramid(image, pyramid_levels)
     laplacian_pyramid = []
     for i in range(pyramid_levels - 1):
-        laplacian_pyramid.append((gauss_pyramid[i] - cv2.pyrUp(gauss_pyramid[i + 1])) + 0)
+        laplacian_pyramid.append(
+            (gauss_pyramid[i] - cv2.pyrUp(gauss_pyramid[i + 1])) + 0
+        )
 
     laplacian_pyramid.append(gauss_pyramid[-1])
     return laplacian_pyramid
@@ -40,8 +42,16 @@ def _create_pyramid(video, pyramid_levels, pyramid_fn):
         for pyramid_level, pyramid_sub_frame in enumerate(frame_pyramid):
             if frame_number == 0:
                 vid_pyramid.append(
-                    numpy.zeros((video.shape[0], pyramid_sub_frame.shape[0], pyramid_sub_frame.shape[1], 3),
-                                dtype="float"))
+                    numpy.zeros(
+                        (
+                            video.shape[0],
+                            pyramid_sub_frame.shape[0],
+                            pyramid_sub_frame.shape[1],
+                            3,
+                        ),
+                        dtype="float",
+                    )
+                )
 
             vid_pyramid[pyramid_level][frame_number] = pyramid_sub_frame
 

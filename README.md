@@ -8,21 +8,12 @@ http://people.csail.mit.edu/mrub/vidmag/
 **Warning from the author: This code is not in a working state.**  I'm slowly adding testing to identify whats wrong, but this project is very low priority.  Pull-requests welcome!
 
 ## Installation
-  - Install OpenCV
-  - `pip install eulerian-magnification`
-  
-  or
-  
-    docker build -t eulerian .
-    docker run -it eulerian /bin/bash
+  - `pip install eulerian-magnification opencv-python`
 
 ## Requirements
-  - Python 3.5, untested on Python 2.7.
-  - OpenCV 3+.
+  - Python 3.12+
+  - OpenCV 4+ (`opencv-python`, `opencv-python-headless`, or `opencv-contrib-python`).
   - numpy, scipy, matplotlib
-
-On windows you can download the needed python dependencies [here](http://www.lfd.uci.edu/~gohlke/pythonlibs/). Make sure you install the MKL
-version of numpy as the scipy binary depends on it.
 
 ## Usage
 
@@ -77,13 +68,16 @@ Additionally, some videos are better suited to motion amplification using a lapl
 On windows with OpenCv2 it may be necessary to add *C:\\OpenCV2.3\\build\\x86\\vc10\\bin* to the system path for videos to load
 properly.  Make sure you adjust the path to the actual location of your opencv library.
 
-## Push to Pypi
+## Development
 
-    git tag 0.22
-    git push --tags
-    python setup.py sdist
-    twine upload dist/*
-    rm dist -r
+    make init   # set up the environment with uv
+    make check  # format, lint, typecheck, test
+
+## Releasing
+
+    gh release create vX.Y.Z --generate-notes
+
+CI publishes the release to PyPI.
 
 
 ## Author
