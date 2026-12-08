@@ -12,16 +12,16 @@ import eulerian_magnification as em
 SOURCE_URL = "https://people.csail.mit.edu/mrub/evm/video/"
 VIDEOS_DIR = Path("eulerian_source_videos")
 
-# name, mode, (freq_min, freq_max), amplification, options
+# name, mode, (freq_min, freq_max) in Hz of the files as played back, amplification, options
 EXAMPLES = [
     ("baby", "motion", (0.4, 3), 20, {}),
     ("baby2", "color", (2.33, 2.67), 150, {"level": 6}),
-    ("camera", "motion", (45, 100), 60, {}),
+    ("camera", "motion", (4.5, 10), 60, {}),  # filmed at 300 fps: 45-100 Hz real
     ("face", "color", (50 / 60, 60 / 60), 50, {"level": 4}),
     ("face2", "motion", (0.5, 10), 20, {}),
-    ("guitar", "motion", (72, 92), 50, {}),
+    ("guitar", "motion", (3.6, 4.6), 50, {}),  # filmed at 600 fps: 72-92 Hz real
     ("shadow", "motion", (0.5, 10), 10, {}),
-    ("subway", "motion", (3.6, 6.2), 30, {}),
+    ("subway", "motion", (3.6, 6.2), 8, {}),  # handheld: more warps the whole frame
     ("wrist", "motion", (0.4, 3), 20, {}),
 ]
 
