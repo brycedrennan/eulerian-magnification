@@ -1,85 +1,56 @@
-import os
+from collections.abc import Iterable, Iterator
+from pathlib import Path
 
 import cv2
-import numpy
-
-from eulerian_magnification.transforms import float_to_uint8, uint8_to_float
+import numpy as np
 
 
-def load_image(img_path):
-    img_path = str(img_path)
-    img = cv2.imread(img_path)
-    return uint8_to_float(img)
+def read_video(path: str | Path) -> tuple[float, Iterator[np.ndarray]]:
+    """Open a video. Returns its frame rate and a lazy iterator of uint8 BGR frames."""
+    path = str(path)
+    if not Path(path).is_file():
+        raise FileNotFoundError(path)
+    capture = cv2.VideoCapture(path)
+    if not capture.isOpened():
+        raise ValueError(f"OpenCV can't read video: {path}")
 
-
-def _load_video(video_filename):
-    """Load a video into a numpy array"""
-    video_filename = str(video_filename)
-    print("Loading " + video_filename)
-    if not os.path.isfile(video_filename):
-        raise FileNotFoundError(video_filename)
-    # noinspection PyArgumentList
-    capture = cv2.VideoCapture(video_filename)
-    frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-    width, height = get_capture_dimensions(capture)
-    fps = capture.get(cv2.CAP_PROP_FPS)
-    x = 0
-    vid_frames = numpy.zeros((frame_count, height, width, 3), dtype="uint8")
-    while capture.isOpened():
-        ret, frame = capture.read()
-        if not ret:
-            break
-
-        vid_frames[x] = frame
-        x += 1
-    capture.release()
-
-    return vid_frames, fps
-
-
-def load_video_float(video_filename):
-    vid_data, fps = _load_video(video_filename)
-    return uint8_to_float(vid_data), fps
-
-
-def get_capture_dimensions(capture):
-    """Get the dimensions of a capture"""
-    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    return width, height
-
-
-def play_video(video_filename):
-    orig_vid, _fps = load_video_float(video_filename)
-    play_vid_data(orig_vid)
-
-
-def play_pyramid(pyramid):
-    i = 0
-    while True:
+    def frames() -> Iterator[np.ndarray]:
         try:
-            for level, vid in enumerate(pyramid):
-                cv2.imshow(f"Level {level}", vid[i])
-            i += 1
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-        except IndexError:
-            break
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    return
+                yield frame
+        finally:
+            capture.release()
+
+    return capture.get(cv2.CAP_PROP_FPS), frames()
 
 
-def play_vid_data(frames):
-    play_pyramid([frames])
+def write_video(path: str | Path, fps: float, frames: Iterable[np.ndarray]) -> int:
+    """Write uint8 BGR frames as they arrive. `.avi` uses MJPG, anything else mp4v.
+
+    Returns the number of frames written.
+    """
+    path = str(path)
+    codec = "MJPG" if path.lower().endswith(".avi") else "mp4v"
+    writer = None
+    count = 0
+    try:
+        for frame in frames:
+            if writer is None:
+                height, width = frame.shape[:2]
+                fourcc = cv2.VideoWriter.fourcc(*codec)
+                writer = cv2.VideoWriter(path, fourcc, fps, (width, height), True)
+            writer.write(frame)
+            count += 1
+    finally:
+        if writer is not None:
+            writer.release()
+    return count
 
 
-def save_video(video, fps, save_filename="media/output.avi"):
-    """Save a video to disk"""
-    # fourcc = cv2.CAP_PROP_FOURCC('M', 'J', 'P', 'G')
-    print(save_filename)
-    video = float_to_uint8(video)
-    fourcc = cv2.VideoWriter.fourcc(*"MJPG")
-    writer = cv2.VideoWriter(
-        save_filename, fourcc, fps, (video.shape[2], video.shape[1]), True
-    )
-    for x in range(video.shape[0]):
-        res = cv2.convertScaleAbs(video[x])
-        writer.write(res)
+def load_video_float(path: str | Path) -> tuple[np.ndarray, float]:
+    """Load a whole video into memory as float [0, 1] BGR. Prefer `read_video` for long videos."""
+    fps, frames = read_video(path)
+    return np.stack(list(frames)).astype(np.float32) / 255, fps

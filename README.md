@@ -20,37 +20,32 @@ http://people.csail.mit.edu/mrub/vidmag/
 This technique works best with videos that have very little motion. Pre-processing a video through a stabilization
 algorithm may help.  Some excellent videos sources can be found here: http://people.csail.mit.edu/mrub/vidmag/
 
-Once you've downloaded the video simply run::
-
     import eulerian_magnification as em
 
-    vid, fps = em.load_video_float(source_path)
-    em.eulerian_magnification(vid, fps, 
-            freq_min=50.0 / 60.0,
-            freq_max=1.0,
-            amplification=50,
-            pyramid_levels=3
-    )
+    # breathing: amplify motion between 0.4 and 3 Hz by 10x
+    em.magnify_video("baby.mp4", "baby_magnified.avi", freq_min=0.4, freq_max=3, amplification=10)
 
+    # pulse: amplify color changes near the heart rate
+    em.magnify_video("face.mp4", "face_magnified.avi", 50 / 60, 60 / 60, 50, method="color")
 
-`freq_min` and `freq_max` specify the frequency in hertz that will be amplified. `amplification` specifies how much that signal will be amplified.
+Videos are processed one frame at a time, so memory use stays small no matter how long the video is.
+`freq_min` and `freq_max` are in hertz and must be below half the frame rate.
 
-It can take a while to find the best parameters for a specific video. To help with that there is the show_frequencies
-function::
+Methods:
+ - `motion`: linear Eulerian magnification on a Laplacian pyramid (Wu et al. 2012). Options: `wavelength_cutoff`
+   (amplify fine detail less, to avoid artifacts), `chroma_attenuation`, `levels`, `order` (filter sharpness).
+ - `color`: amplifies brightness/color changes in a blurred copy of the video, for things like pulse. Options: `level`
+   (how much to blur), `chroma_attenuation`, `order`.
 
+The generators `magnify_motion` and `magnify_color` take any iterable of uint8 BGR frames, so you can feed them from
+a camera too.
 
-    import eulerian_magnification as em
-    
-    vid, fps = em.load_video_float(source_path)
-    em.show_frequencies(vid, fps)
+To find the frequency you want, plot the brightness spectrum of a region:
 
+    video, fps = em.load_video_float("baby.mp4")
+    em.show_frequencies(video, fps)
 
-This will show a graph of the average value of the video as well as a graph of the signal strength at various
-frequencies.
-
-## Todo
- - Butterworth and IIR filters
- - Optimized memory usage to allow processing of larger files
+`replicate_study.py` re-runs the paper's examples with its published settings.
 
 ## Troubleshooting
 

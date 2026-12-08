@@ -1,0 +1,34 @@
+import numpy as np
+import scipy.signal
+
+
+class Bandpass:
+    """Streaming Butterworth band-pass filter over time.
+
+    Call it with one frame (any array shape) at a time; it returns that frame's
+    filtered value. State is two arrays per filter section, so memory does not
+    grow with video length.
+    """
+
+    def __init__(self, fps: float, freq_min: float, freq_max: float, order: int = 1):
+        if not 0 < freq_min < freq_max < fps / 2:
+            raise ValueError(
+                f"need 0 < freq_min < freq_max < fps/2 ({fps / 2:g} Hz), got {freq_min}-{freq_max} Hz"
+            )
+        sos = scipy.signal.butter(
+            order, [freq_min, freq_max], btype="bandpass", fs=fps, output="sos"
+        )
+        self._sections = sos.tolist()  # python floats keep float32 frames float32
+        self._zi = scipy.signal.sosfilt_zi(sos).tolist()
+        self._state: list[list[np.ndarray]] = []
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        if not self._state:
+            # Start as if the first frame had always been there, so the output doesn't flash.
+            self._state = [[z0 * x, z1 * x] for z0, z1 in self._zi]
+        for (b0, b1, b2, _, a1, a2), z in zip(self._sections, self._state, strict=True):
+            y = b0 * x + z[0]
+            z[0] = b1 * x - a1 * y + z[1]
+            z[1] = b2 * x - a2 * y
+            x = y
+        return x
