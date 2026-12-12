@@ -27,13 +27,14 @@ _YIQ_TO_BGR = np.linalg.inv(_BGR_TO_YIQ).astype(np.float32)
 
 def to_yiq(bgr: np.ndarray) -> np.ndarray:
     """uint8 BGR image -> float32 YIQ with Y in [0, 1]."""
-    return bgr.astype(np.float32) @ (_BGR_TO_YIQ.T / 255)
+    return cv2.transform(bgr.astype(np.float32), _BGR_TO_YIQ / 255)
 
 
 def from_yiq(yiq: np.ndarray) -> np.ndarray:
     """float32 YIQ -> uint8 BGR, clipped."""
-    bgr = yiq @ (_YIQ_TO_BGR.T * 255)
-    return np.clip(bgr, 0, 255).round().astype(np.uint8)
+    bgr = cv2.transform(yiq, _YIQ_TO_BGR * 255)
+    np.clip(bgr, 0, 255, out=bgr)
+    return np.rint(bgr, out=bgr).astype(np.uint8)
 
 
 def magnify_color(
