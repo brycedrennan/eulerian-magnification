@@ -21,3 +21,20 @@ def test_write_then_read(tmp_path, suffix):
 def test_read_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError, match="nope.mp4"):
         read_video(tmp_path / "nope.mp4")
+
+
+def test_write_unopenable_destination(tmp_path):
+    with pytest.raises(OSError, match="can't write video"):
+        write_video(tmp_path / "missing" / "out.mp4", 25, wobbling_blob(1.0))
+
+
+def test_rejects_frame_size_change(tmp_path):
+    frame = next(wobbling_blob(1.0))
+    with pytest.raises(ValueError, match="same dimensions"):
+        write_video(tmp_path / "out.avi", 25, [frame, frame[:32]])
+
+
+def test_rejects_grayscale_frame(tmp_path):
+    frame = next(wobbling_blob(1.0))
+    with pytest.raises(ValueError, match="uint8 BGR"):
+        write_video(tmp_path / "out.avi", 25, [frame[..., 0]])

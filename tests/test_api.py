@@ -43,9 +43,23 @@ def test_find_frequencies(tmp_path):
 def test_find_frequencies_region(tmp_path):
     path = tmp_path / "blob.avi"
     em.write_video(path, FPS, wobbling_blob(1.2, shift=1))
-    assert em.find_frequencies(path, region=(0, 0, 20, 20))[0][0] != pytest.approx(
-        1.5, abs=0.1
+    assert em.find_frequencies(path, region=(0, 0, 20, 20)) == []
+    assert em.find_frequencies(path, region=(44, 44, 40, 40))[0][0] == pytest.approx(
+        1.2
     )
+    with pytest.raises(ValueError, match="region"):
+        em.find_frequencies(path, region=(200, 0, 20, 20))
+
+
+def test_magnify_preserves_source(tmp_path):
+    path = tmp_path / "in.avi"
+    em.write_video(path, FPS, wobbling_blob(1.0))
+    alias = tmp_path / "alias.avi"
+    alias.hardlink_to(path)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="different files"):
+        em.magnify(path, alias, (0.5, 2.0))
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("mode", ["motion", "color"])

@@ -38,10 +38,16 @@ def write_video(path: str | Path, fps: float, frames: Iterable[np.ndarray]) -> i
     count = 0
     try:
         for frame in frames:
+            if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+                raise ValueError("expected a uint8 BGR frame")
             if writer is None:
                 height, width = frame.shape[:2]
                 fourcc = cv2.VideoWriter.fourcc(*codec)
                 writer = cv2.VideoWriter(path, fourcc, fps, (width, height), True)
+                if not writer.isOpened():
+                    raise OSError(f"OpenCV can't write video: {path}")
+            elif frame.shape[:2] != (height, width):
+                raise ValueError("all frames must have the same dimensions")
             writer.write(frame)
             count += 1
     finally:

@@ -5,7 +5,7 @@ from typing import Literal
 import cv2
 import numpy as np
 
-from eulerian_magnification.color import magnify_color, to_yiq
+from eulerian_magnification.color import magnify_color
 from eulerian_magnification.io import read_video, write_video
 from eulerian_magnification.motion import magnify_motion
 
@@ -43,6 +43,8 @@ def magnify(
     **options,
 ) -> int:
     """Magnify video file `src` into `dst` (see `magnify_frames`). Returns frames written."""
+    if Path(dst).exists() and Path(src).samefile(dst):
+        raise ValueError("source and destination must be different files")
     fps, frames = read_video(src)
     return write_video(
         dst, fps, magnify_frames(frames, fps, freq, amplification, mode, **options)
@@ -59,14 +61,21 @@ def find_frequencies(
 
     Use it to choose `freq` for `magnify`. `region` is (x, y, width, height) to look at
     one area. Frequencies below `min_freq` (slow drift, lighting changes) are ignored.
+    Returns an empty list when no peaks are detected.
     """
     fps, frames = read_video(src)
     small = []
     for frame in frames:
-        if region:
+        if region is not None:
             x, y, w, h = region
+            if not (
+                0 <= x < frame.shape[1] and 0 <= y < frame.shape[0] and w > 0 and h > 0
+            ):
+                raise ValueError(
+                    "region must have positive dimensions and start inside the frame"
+                )
             frame = frame[y : y + h, x : x + w]
-        luma = to_yiq(frame)[..., 0]
+        luma = cv2.cvtColor(frame.astype(np.float32), cv2.COLOR_BGR2GRAY)
         while luma.shape[1] > 64:
             luma = cv2.pyrDown(luma)
         small.append(luma)
@@ -76,10 +85,14 @@ def find_frequencies(
     # Power spectrum of every (downsampled) pixel over time, summed: catches motion at
     # edges as well as overall brightness changes.
     pixels = np.stack(small).reshape(len(small), -1)
-    power = (np.abs(np.fft.rfft(pixels - pixels.mean(0), axis=0)) ** 2).sum(1)
-    freqs = np.fft.rfftfreq(len(small), 1 / fps)
+    del small
+    # Subtracting a constant only changes DC and makes static pixels exactly zero.
+    pixels -= pixels[0].copy()
+    power = (np.abs(np.fft.rfft(pixels, axis=0)) ** 2).sum(1)
+    power[0] = 0
+    freqs = np.fft.rfftfreq(len(pixels), 1 / fps)
 
-    usable = freqs >= min_freq
+    usable = (freqs >= min_freq) & (power > 0)
     peaks = [
         i
         for i in np.flatnonzero(usable)
@@ -87,5 +100,7 @@ def find_frequencies(
         and power[i] >= power[min(i + 1, len(power) - 1)]
     ]
     peaks.sort(key=lambda i: power[i], reverse=True)
-    strongest = power[peaks[0]] if peaks else 1
+    if not peaks:
+        return []
+    strongest = power[peaks[0]]
     return [(float(freqs[i]), float(power[i] / strongest)) for i in peaks[:top]]
