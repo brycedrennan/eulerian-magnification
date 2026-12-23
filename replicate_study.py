@@ -16,12 +16,12 @@ EXAMPLES = [
     ("baby", "motion", (0.4, 3), 20, {}),
     ("baby2", "color", (2.33, 2.67), 150, {"level": 6}),
     ("camera", "motion", (4.5, 10), 60, {}),  # filmed at 300 fps: 45-100 Hz real
-    ("face", "color", (50 / 60, 60 / 60), 50, {"level": 4}),
-    ("face2", "motion", (0.5, 10), 20, {}),
+    ("face", "color", (50 / 60, 60 / 60), 50, {"level": 6}),
+    ("face2", "motion", (0.83, 1), 20, {}),  # the pulse; wider bands smear the face
     ("guitar", "motion", (3.6, 4.6), 50, {}),  # filmed at 600 fps: 72-92 Hz real
     ("shadow", "motion", (0.5, 10), 10, {}),
-    ("subway", "motion", (3.6, 6.2), 8, {}),  # handheld: more warps the whole frame
-    ("wrist", "motion", (0.4, 3), 20, {}),
+    ("subway", "motion", (3.6, 6.2), 4, {}),  # handheld: more warps the whole frame
+    ("wrist", "motion", (0.7, 2), 10, {}),
 ]
 
 

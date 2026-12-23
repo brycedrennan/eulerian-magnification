@@ -5,12 +5,33 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eulerian-magnification"
 dynamic = ["version"]
-description = "Amplify tiny movements in video."
+description = "See the invisible: magnify tiny movements and color changes in video, like breathing, a pulse or vibration."
 readme = "README.md"
 authors = [{ name = "Bryce Drennan", email = "eulerian-magnify@brycedrennan.com" }]
 license = "MIT"
 license-files = ["LICENSE.txt"]
-keywords = ["eulerian magnification", "opencv", "motion amplification", "video"]
+keywords = [
+    "eulerian video magnification",
+    "motion magnification",
+    "motion amplification",
+    "pulse",
+    "vibration",
+    "opencv",
+    "video",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 requires-python = ">=3.12"
 dependencies = [
     "numpy",
@@ -26,6 +47,8 @@ eulerian-magnify = "eulerian_magnification.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/brycedrennan/eulerian-magnification"
+Issues = "https://github.com/brycedrennan/eulerian-magnification/issues"
+Changelog = "https://github.com/brycedrennan/eulerian-magnification/releases"
 
 [dependency-groups]
 dev = [

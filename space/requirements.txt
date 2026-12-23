@@ -1,0 +1,1 @@
+eulerian-magnification[opencv]>=1.0
