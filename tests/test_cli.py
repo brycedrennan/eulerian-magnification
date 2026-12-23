@@ -1,8 +1,12 @@
+import sys
+import warnings
+
+import pytest
 from typer.testing import CliRunner
 
 import eulerian_magnification as em
 from eulerian_magnification.cli import app
-from tests.base import FPS, FRAMES, wobbling_blob
+from tests.base import FPS, FRAMES, SIZE, wobbling_blob
 
 runner = CliRunner()
 
@@ -23,11 +27,82 @@ def test_magnify_and_frequencies(tmp_path):
     assert dst.exists()
 
 
-def test_rejects_band_above_nyquist(tmp_path):
-    src = tmp_path / "in.avi"
+def test_no_frequencies(tmp_path):
+    src = tmp_path / "still.avi"
+    em.write_video(src, FPS, [next(wobbling_blob(1.0))] * 30)
+    result = runner.invoke(app, ["frequencies", str(src)])
+    assert (result.exit_code, result.stdout) == (0, "")
+    assert result.stderr == "No repeating changes found.\n"
+
+
+def test_magnify_options(tmp_path):
+    src, dst = tmp_path / "in.avi", tmp_path / "out.avi"
     em.write_video(src, FPS, wobbling_blob(1.0))
-    result = runner.invoke(
-        app, ["magnify", str(src), str(tmp_path / "o.avi"), "--freq", "1", "20"]
+    args = ["magnify", str(src), str(dst), "--freq", "1", "2"]
+    result = runner.invoke(app, [*args, "--side-by-side", "--stabilize", "--color"])
+    assert result.exit_code == 0, result.output
+    assert next(em.read_video(dst)[1]).shape == (SIZE, 2 * SIZE, 3)
+
+
+def test_user_errors_are_one_line(tmp_path):
+    src, out = tmp_path / "in.avi", str(tmp_path / "out.avi")
+    em.write_video(src, FPS, wobbling_blob(1.0))
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    for args, message in [
+        (["magnify", src, out, "--freq", 1, 20], "fps/2 (15 Hz)"),
+        (["magnify", src, src, "--freq", 1, 2], "must be different files"),
+        (["magnify", src, tmp_path / "no" / "o.avi", "--freq", 1, 2], "can't write"),
+        (["magnify", broken, out, "--freq", 1, 2], "not a readable video"),
+        (["frequencies", broken], "not a readable video"),
+        (["frequencies", src, "--region", 500, 0, 9, 9], "region must"),
+    ]:
+        result = runner.invoke(app, [str(a) for a in args])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert result.stderr.startswith("Error: ")
+        assert message in result.stderr
+        assert result.stderr.count("\n") == 1
+
+
+def test_warnings_are_plain(monkeypatch):
+    def warn(*_args, **_options):
+        warnings.warn("camera is wobbly", stacklevel=1)
+
+    monkeypatch.setattr("eulerian_magnification.cli.magnify_camera", warn)
+    result = runner.invoke(app, ["camera", "--freq", "1", "2"])
+    assert result.exit_code == 0
+    assert result.stderr == "Warning: camera is wobbly\n"
+
+
+def test_camera_options(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "eulerian_magnification.cli.magnify_camera",
+        lambda *args, **options: calls.append((args, options)),
     )
-    assert result.exit_code != 0
-    assert "fps/2" in str(result.exception)
+    args = ["camera", "--freq", "1", "2", "-x", "9", "--color", "--side-by-side"]
+    assert runner.invoke(app, [*args, "--camera", "1"]).exit_code == 0
+    assert calls == [(((1, 2), 9, "color"), {"side_by_side": True, "camera": 1})]
+
+
+@pytest.mark.parametrize("total", [FRAMES, None])
+@pytest.mark.parametrize("terminal", [True, False])
+def test_progress(tmp_path, monkeypatch, total, terminal):
+    src, dst = tmp_path / "in.avi", tmp_path / "out.avi"
+    em.write_video(src, FPS, wobbling_blob(1.0))
+    monkeypatch.setattr("eulerian_magnification.api.count_frames", lambda *_: total)
+    stderr = (tmp_path / "stderr").open("w+", newline="")
+    monkeypatch.setattr(stderr, "isatty", lambda: terminal, raising=False)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(sys, "stdout", stderr)  # both go to the same terminal
+    monkeypatch.setattr("shutil.which", lambda _: None)  # causes a warning
+    args = ["magnify", str(src), str(dst), "--freq", "1", "2", "--color"]
+    app(args, standalone_mode=False)
+    stderr.seek(0)
+    shown = stderr.read()
+    assert ("Magnifying" in shown) == terminal
+    assert ("100%" in shown) == (terminal and total is not None)
+    assert ("\r\033[KWarning: ffmpeg is" in shown) == terminal
+    assert f"\nWrote {FRAMES} frames" in shown
+    assert shown.count("\n") == (3 if terminal else 2)

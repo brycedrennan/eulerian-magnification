@@ -1,4 +1,12 @@
-from collections.abc import Iterable, Iterator
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import warnings
+from collections.abc import Callable, Generator, Iterable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import cv2
@@ -6,51 +14,280 @@ import numpy as np
 
 
 def read_video(path: str | Path) -> tuple[float, Iterator[np.ndarray]]:
-    """Open a video. Returns its frame rate and a lazy iterator of uint8 BGR frames."""
+    """Open a video. Returns its frame rate and a lazy iterator of uint8 BGR frames.
+
+    Frames come at a constant rate: where the file's timestamps are uneven (phones, screen
+    recordings), frames are repeated or dropped so that frame `n` is always at `n / fps` seconds.
+    """
     path = str(path)
     if not Path(path).is_file():
         raise FileNotFoundError(path)
-    capture = cv2.VideoCapture(path)
-    if not capture.isOpened():
-        raise ValueError(f"OpenCV can't read video: {path}")
+    fps, has_timestamps = _frame_rate(path)
+    capture = _open(path)
 
     def frames() -> Iterator[np.ndarray]:
+        decoded = count = 0  # frames read, frames yielded
+        previous, previous_t = None, 0.0
         try:
             while True:
                 ok, frame = capture.read()
                 if not ok:
-                    return
+                    break
+                decoded += 1
+                if has_timestamps:
+                    t = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                    if (
+                        t <= 0 and count
+                    ):  # missing on the last frames of some avi and mpg
+                        t = previous_t + 1 / fps
+                    if not -1 < t - previous_t < 60:
+                        raise ValueError(
+                            f"timestamps in {path} jump from {previous_t:.1f}s to {t:.1f}s; "
+                            "re-encode it first: ffmpeg -i INPUT -fps_mode cfr OUTPUT.mp4"
+                        )
+                    # Under 3/4 frame off is jitter: following it would only add judder.
+                    late = t * fps - count
+                    if late < -0.75:
+                        continue
+                    if late > 0.75 and previous is not None:
+                        for _ in range(round(late)):
+                            yield previous
+                            count += 1
+                    previous, previous_t = frame, t
                 yield frame
+                count += 1
         finally:
+            expected = capture.get(cv2.CAP_PROP_FRAME_COUNT)
             capture.release()
+        if max(decoded, count) < 0.9 * expected:
+            warnings.warn(
+                f"read only {decoded} of {expected:.0f} frames in {path}: it may be damaged or trimmed",
+                stacklevel=2,
+            )
 
-    return capture.get(cv2.CAP_PROP_FPS), frames()
+    return fps, frames()
 
 
-def write_video(path: str | Path, fps: float, frames: Iterable[np.ndarray]) -> int:
-    """Write uint8 BGR frames as they arrive. `.avi` uses MJPG, anything else mp4v.
+def count_frames(path: str | Path, fps: float) -> int | None:
+    """About how many frames `read_video` will give at `fps`, or None if the file doesn't say."""
+    capture = _open(str(path))
+    count, file_fps = (
+        capture.get(p) for p in (cv2.CAP_PROP_FRAME_COUNT, cv2.CAP_PROP_FPS)
+    )
+    capture.release()
+    # Some files (webm, raw streams) report zero, negative or not-a-number.
+    if not (0 < count < 1e9 and 0 < file_fps < math.inf):
+        return None
+    return max(1, round(count * fps / file_fps))
 
-    Returns the number of frames written.
+
+def _open(path: str) -> cv2.VideoCapture:
+    # Skip OpenCV's fallback backends: they only add noise to stderr when a file is damaged.
+    ffmpeg = cv2.videoio_registry.hasBackend(cv2.CAP_FFMPEG)
+    # Absolute, because ffmpeg takes "12:30.mp4" for a URL.
+    capture = cv2.VideoCapture(
+        os.path.abspath(path), cv2.CAP_FFMPEG if ffmpeg else cv2.CAP_ANY
+    )
+    if not capture.isOpened():
+        raise ValueError(
+            f"not a readable video (empty, damaged or unsupported): {path}"
+        )
+    return capture
+
+
+def _frame_rate(path: str) -> tuple[float, bool]:
+    """Frame rate, and whether frames have timestamps, checked against the first 100 frames."""
+    capture = _open(path)
+    fps = capture.get(cv2.CAP_PROP_FPS)
+    times = []
+    while len(times) < 100 and capture.grab():
+        times.append(capture.get(cv2.CAP_PROP_POS_MSEC) / 1000)
+    capture.release()
+    if not times:
+        raise ValueError(f"no video frames could be read from {path}")
+
+    steps = np.diff(times)
+    steps = steps[steps > 0]
+    if len(steps):
+        typical = np.median(steps)
+        rate = 1 / steps[(steps > typical / 2) & (steps < typical * 1.5)].mean()
+        # Files report their average rate, which is low if frames were skipped, or nonsense
+        # (0, NaN, 1000 in some webm files). A real one can still beat a slow first 100 frames.
+        if not 0.95 * rate < fps < 4 * rate:
+            fps = round(float(rate), 3)
+    if not 0 < fps < math.inf:
+        raise ValueError(
+            f"{path} has no usable frame rate; set one first: ffmpeg -r FPS -i INPUT OUTPUT.mp4"
+        )
+    if len(times) > 1 and not len(steps):
+        warnings.warn(
+            f"{path} has no timestamps: assuming {fps:g} frames per second",
+            stacklevel=3,
+        )
+    return fps, len(steps) > 0
+
+
+def write_video(
+    path: str | Path,
+    fps: float,
+    frames: Iterable[np.ndarray],
+    audio_from: str | Path | None = None,
+) -> int:
+    """Write uint8 BGR frames as they arrive. Returns the number of frames written.
+
+    `.avi` is Motion JPEG, anything else H.264. The first audio track of the `audio_from` file,
+    if it has one, is added. Without the `ffmpeg` program there is no audio, and mp4 files use
+    an older codec (mp4v) that browsers don't play.
+
+    `path` is only created or replaced once everything has been written.
     """
-    path = str(path)
-    codec = "MJPG" if path.lower().endswith(".avi") else "mp4v"
-    writer = None
+    path = Path(path).resolve()
+    if not 0 < fps < math.inf:
+        raise ValueError(f"fps must be a positive number, got {fps}")
+    if path.is_dir() or not path.parent.is_dir():
+        raise OSError(f"can't write video: {path}")
+    if audio_from and not Path(audio_from).is_file():
+        raise FileNotFoundError(audio_from)
+    frames = iter(frames)
+    frame = next(frames, None)
+    if frame is None:
+        raise ValueError("no frames to write")
+    shape = frame.shape
     count = 0
-    try:
-        for frame in frames:
-            if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
-                raise ValueError("expected a uint8 BGR frame")
-            if writer is None:
-                height, width = frame.shape[:2]
-                fourcc = cv2.VideoWriter.fourcc(*codec)
-                writer = cv2.VideoWriter(path, fourcc, fps, (width, height), True)
-                if not writer.isOpened():
-                    raise OSError(f"OpenCV can't write video: {path}")
-            elif frame.shape[:2] != (height, width):
-                raise ValueError("all frames must have the same dimensions")
-            writer.write(frame)
-            count += 1
-    finally:
-        if writer is not None:
-            writer.release()
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".eulerian-") as tmp:
+        partial = Path(tmp) / path.name
+        with _writer(partial, fps, shape[1::-1], audio_from) as write:
+            while frame is not None:
+                if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+                    raise ValueError("expected a uint8 BGR frame")
+                if frame.shape != shape:
+                    raise ValueError("all frames must have the same dimensions")
+                write(frame)
+                count += 1
+                frame = next(frames, None)
+        os.replace(partial, path)
     return count
+
+
+def _writer(path: Path, fps: float, size: tuple[int, int], audio_from):
+    avi = path.suffix.lower() == ".avi"
+    if shutil.which("ffmpeg"):
+        return _ffmpeg_writer(path, fps, size, avi, audio_from)
+    problems = ["has no audio"] if audio_from else []
+    if not avi:
+        problems.append("may not play in browsers")
+    if problems:
+        warnings.warn(
+            f"ffmpeg is not installed, so {path.name} {' and '.join(problems)}",
+            stacklevel=3,
+        )
+    return _opencv_writer(path, fps, size, "MJPG" if avi else "mp4v")
+
+
+@contextmanager
+def _opencv_writer(
+    path: Path, fps: float, size: tuple[int, int], codec: str
+) -> Generator[Callable[[np.ndarray], object]]:
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*codec), fps, size, True)
+    count = 0
+
+    def write(frame: np.ndarray) -> None:
+        nonlocal count
+        writer.write(frame)
+        count += 1
+
+    try:
+        if not writer.isOpened():
+            raise OSError(f"OpenCV can't write video: {path.name}")
+        yield write
+    finally:
+        writer.release()
+    # OpenCV says nothing when the disk is full, so count what can be read back.
+    capture = cv2.VideoCapture(str(path))
+    readable = 0
+    while capture.grab():
+        readable += 1
+    capture.release()
+    if readable < count:
+        raise OSError(
+            f"only {readable} of {count} frames of {path.name} were saved: is the disk full?"
+        )
+
+
+@contextmanager
+def _ffmpeg_writer(
+    path: Path, fps: float, size: tuple[int, int], avi: bool, audio_from
+) -> Generator[Callable[[np.ndarray], object]]:
+    width, height = size
+    # H.264 in browsers needs even dimensions: repeat the last row/column if necessary.
+    right, bottom = (0, 0) if avi else (width % 2, height % 2)
+    command = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "bgr24"]
+    command += ["-video_size", f"{width + right}x{height + bottom}"]
+    command += ["-framerate", str(fps), "-i", "pipe:0"]
+    if audio_from:
+        source = str(Path(audio_from).resolve())
+        command += ["-itsoffset", str(-_video_delay(source)), "-i", source]
+        # aresample trims or pads the start so the audio begins exactly with the first frame.
+        command += ["-map", "0:v", "-map", "1:a:0?"]
+        command += ["-af", "aresample=async=1:first_pts=0"]
+        command += ["-c:a", "pcm_s16le"] if avi else ["-c:a", "aac", "-b:a", "192k"]
+    if avi:
+        command += ["-vf", "scale=flags=bicubic+accurate_rnd"]
+        command += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
+    else:
+        # Say which color matrix was used, or players guess and shift the colors.
+        command += ["-vf", "scale=out_color_matrix=bt709:flags=bicubic+accurate_rnd"]
+        command += ["-colorspace", "bt709", "-color_range", "tv"]
+        command += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"]
+        command += ["-movflags", "+faststart"]
+    command.append(str(path))
+
+    # Errors go to a file, not a pipe: nobody would be reading the pipe and it could fill up.
+    with (
+        tempfile.TemporaryFile() as log,
+        subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log
+        ) as process,
+    ):
+        stdin = process.stdin
+        assert stdin is not None
+
+        def write(frame: np.ndarray) -> None:
+            if right or bottom:
+                frame = cv2.copyMakeBorder(
+                    frame, 0, bottom, 0, right, cv2.BORDER_REPLICATE
+                )
+            stdin.write(np.ascontiguousarray(frame).data)
+
+        broken = False
+        try:
+            yield write
+            stdin.close()
+        except BrokenPipeError:  # ffmpeg quit early; its log says why
+            broken = True
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            with suppress(OSError):
+                stdin.close()
+        if process.wait() or broken:
+            log.seek(0)
+            message = log.read().decode(errors="replace").strip()
+            if "Unknown encoder" in message:
+                message += "\nThis ffmpeg can't make H.264: install a full build, or write to .avi"
+            raise OSError(f"ffmpeg can't write {path.name}: {message}")
+
+
+def _video_delay(path: str) -> float:
+    """Seconds between the start of a file and its first video frame."""
+    if not shutil.which("ffprobe"):
+        return 0
+    command = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json"]
+    command += ["-show_entries", "stream=start_time:format=start_time", path]
+    info = json.loads(subprocess.run(command, capture_output=True, check=True).stdout)
+    try:
+        video, file = info["streams"][0]["start_time"], info["format"]["start_time"]
+        return float(video) - float(file)
+    except (KeyError, IndexError):  # raw streams have no times
+        return 0

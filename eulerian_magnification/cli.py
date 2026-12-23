@@ -1,46 +1,143 @@
+import os
+import sys
+import warnings
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Annotated
 
+import cv2
 import typer
 
 from eulerian_magnification.api import find_frequencies, magnify
+from eulerian_magnification.camera import magnify_camera
 
 app = typer.Typer(
     help="Amplify tiny movements and color changes in video.", no_args_is_help=True
 )
 
+Source = Annotated[Path, typer.Argument(exists=True, dir_okay=False)]
+Freq = Annotated[
+    tuple[float, float], typer.Option(help="Band to amplify, in Hz: MIN MAX.")
+]
+Amplification = Annotated[
+    float | None,
+    typer.Option("--amplification", "-x", help="Default 20 (motion), 50 (color)."),
+]
+Color = Annotated[
+    bool,
+    typer.Option("--color", help="Amplify color changes (pulse) instead of motion."),
+]
+SideBySide = Annotated[
+    bool, typer.Option("--side-by-side", help="Show the original on the left.")
+]
+
+
+@contextmanager
+def _plain_messages() -> Generator[None]:
+    """Print errors the user can fix, and warnings, as plain lines instead of Python internals."""
+
+    def show(message, *_args, **_options) -> None:
+        # On a terminal, replace the progress bar; it draws itself again below.
+        clear = "\r\033[K" if sys.stderr.isatty() else ""
+        typer.echo(f"{clear}Warning: {message}", err=True)
+
+    # OpenCV and its built-in ffmpeg would add their own noise about unreadable files.
+    if hasattr(cv2.utils, "logging"):  # OpenCV 4.13+
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+    os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
+    with warnings.catch_warnings():
+        warnings.showwarning = show  # ty: ignore[invalid-assignment]
+        try:
+            yield
+        except FileNotFoundError as error:
+            typer.echo(f"Error: file not found: {error.filename or error}", err=True)
+        except (OSError, ValueError) as error:
+            typer.echo(f"Error: {error}", err=True)
+        else:
+            return
+    raise typer.Exit(1)
+
 
 @app.command(name="magnify")
 def magnify_command(
-    src: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    src: Source,
     dst: Path,
-    freq: Annotated[
-        tuple[float, float], typer.Option(help="Band to amplify, in Hz: MIN MAX.")
-    ],
-    amplification: Annotated[
-        float | None,
-        typer.Option("--amplification", "-x", help="Default 20 (motion), 50 (color)."),
-    ] = None,
-    color: Annotated[
+    freq: Freq,
+    amplification: Amplification = None,
+    color: Color = False,
+    side_by_side: SideBySide = False,
+    stabilize: Annotated[
         bool,
         typer.Option(
-            "--color", help="Amplify color changes (pulse) instead of motion."
+            "--stabilize", help="Remove camera shake first, for handheld footage."
         ),
     ] = False,
 ) -> None:
-    """Magnify SRC into DST (.avi = MJPG, otherwise mp4v)."""
-    count = magnify(src, dst, freq, amplification, "color" if color else "motion")
-    typer.echo(f"Wrote {count} frames to {dst}")
+    """Magnify SRC into DST (.avi = Motion JPEG, otherwise H.264; audio is kept).
+
+    Without the ffmpeg program there is no audio, and browsers may not play the result.
+    """
+    with _plain_messages():
+        stack = ExitStack()  # closes the progress bar
+
+        def progress(frames, total):
+            bar = typer.progressbar(
+                frames,
+                length=total,
+                label="Magnifying",
+                file=sys.stderr,
+                hidden=not sys.stderr.isatty(),
+            )
+            return stack.enter_context(bar)
+
+        with stack:
+            count = magnify(
+                src,
+                dst,
+                freq,
+                amplification,
+                "color" if color else "motion",
+                side_by_side=side_by_side,
+                stabilize=stabilize,
+                progress=progress,
+            )
+        typer.echo(f"Wrote {count} frames to {dst}")
+
+
+@app.command()
+def camera(
+    freq: Freq,
+    amplification: Amplification = None,
+    color: Color = False,
+    side_by_side: SideBySide = False,
+    camera: Annotated[int, typer.Option(help="Which camera, counting from 0.")] = 0,
+) -> None:
+    """Show live magnified video from a webcam until a key is pressed."""
+    with _plain_messages():
+        magnify_camera(
+            freq,
+            amplification,
+            "color" if color else "motion",
+            side_by_side=side_by_side,
+            camera=camera,
+        )
 
 
 @app.command()
 def frequencies(
-    src: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    src: Source,
     region: Annotated[
         tuple[int, int, int, int] | None,
         typer.Option(help="Only look at X Y WIDTH HEIGHT."),
     ] = None,
 ) -> None:
     """List the strongest repeating changes in SRC, to choose --freq."""
-    for hz, strength in find_frequencies(src, region):
-        typer.echo(f"{hz:6.2f} Hz  {60 * hz:5.0f}/min  {'#' * round(40 * strength)}")
+    with _plain_messages():
+        found = find_frequencies(src, region)
+        if not found:
+            typer.echo("No repeating changes found.", err=True)
+        for hz, strength in found:
+            typer.echo(
+                f"{hz:6.2f} Hz  {60 * hz:5.0f}/min  {'#' * round(40 * strength)}"
+            )

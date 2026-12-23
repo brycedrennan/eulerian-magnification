@@ -1,16 +1,37 @@
 import hashlib
+import json
+import shutil
+import subprocess
 import tempfile
 import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 TEST_DATA_PATH = Path(tempfile.gettempdir()) / "eulerian-magnification"
 TEST_DATA_URL = "https://s3-us-west-1.amazonaws.com/eulerian-magnify/"
 
 FPS, FRAMES, SIZE = 30, 150, 128
 _YY, _XX = np.mgrid[:SIZE, :SIZE]
+
+needs_ffmpeg = pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    reason="ffmpeg is not installed",
+)
+
+
+def run_ffmpeg(*args) -> bytes:
+    command = ["ffmpeg", "-v", "error", *map(str, args)]
+    return subprocess.run(command, stdout=subprocess.PIPE, check=True).stdout
+
+
+def probe(path) -> list[dict]:
+    """ffprobe's description of each stream."""
+    command = ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)]
+    result = subprocess.run(command, stdout=subprocess.PIPE, check=True)
+    return json.loads(result.stdout)["streams"]
 
 
 def wobbling_blob(

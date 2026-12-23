@@ -61,5 +61,6 @@ jobs:
         enable-cache: false
     - run: echo "UV_PYTHON=$pythonLocation" >> $GITHUB_ENV
     - run: uv sync --locked --all-extras
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
     - name: Test with python ${{ matrix.python-version }}
       run: uv run --locked --all-extras -- pytest
