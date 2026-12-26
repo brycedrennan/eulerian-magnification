@@ -59,3 +59,36 @@ def test_static_video_is_unchanged():
     frame = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
     for out in magnify_motion([frame] * 10, FPS, 0.5, 2.0, 50):
         assert np.abs(out.astype(int) - frame).max() <= 1
+
+
+def test_tracks_tiny_sub_milliradian_phase_shift():
+    """Float32 arccos collapses to 0 below ~5e-4 rad; cartToPolar preserves small shifts."""
+    from eulerian_magnification.motion import _Level
+
+    x = np.arange(64)
+    shift = 1e-4
+    b0 = np.tile(np.cos(2 * np.pi * x / 8), (32, 1)).astype(np.float32)
+    b1 = np.tile(np.cos(2 * np.pi * x / 8 - shift), (32, 1)).astype(np.float32)
+    level = _Level(b0, FPS, 0.5, 2.0, 1)
+    level.magnify(b1, 10, 2)
+    assert np.median(level.phase_cos) == pytest.approx(-shift, rel=0.05)
+
+
+def test_validates_motion_arguments_eagerly():
+    with pytest.raises(ValueError, match="fps/2"):
+        magnify_motion([], FPS, 1, 20)
+    for levels in (0, 1):
+        with pytest.raises(ValueError, match="levels must be at least 2"):
+            magnify_motion([], FPS, 0.5, 2.0, levels=levels)
+    for sigma in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="sigma must be a positive number"):
+            magnify_motion([], FPS, 0.5, 2.0, sigma=sigma)
+    tiny = np.zeros((16, 16, 3), np.uint8)
+    with pytest.raises(ValueError, match="too small"):
+        list(magnify_motion([tiny, tiny], FPS, 0.5, 2.0))
+
+
+def test_riesz_kernel_cache_is_bounded():
+    from eulerian_magnification.motion import _riesz_kernels
+
+    assert _riesz_kernels.cache_info().maxsize == 64

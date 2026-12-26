@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from eulerian_magnification.color import from_yiq, magnify_color, to_yiq
 from tests.base import FPS, FRAMES
@@ -34,3 +35,10 @@ def test_static_video_is_unchanged():
     frame = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
     for out in magnify_color([frame] * 10, FPS, 0.5, 2.0, 50):
         np.testing.assert_array_equal(out, frame)
+
+
+def test_validates_color_arguments_eagerly():
+    with pytest.raises(ValueError, match="fps/2"):
+        magnify_color([], FPS, 1, 20)
+    with pytest.raises(ValueError, match="level must be non-negative"):
+        magnify_color([], FPS, 0.5, 2.0, level=-1)

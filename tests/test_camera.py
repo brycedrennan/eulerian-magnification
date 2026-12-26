@@ -8,8 +8,8 @@ import eulerian_magnification as em
 class FakeCamera:
     """30 fps camera on a fake clock. Never opens real hardware."""
 
-    def __init__(self, frames=1000, opened=True):
-        self.left, self.opened = frames, opened
+    def __init__(self, frames=1000, opened=True, shape=(720, 1280, 3)):
+        self.left, self.opened, self.shape = frames, opened, shape
         self.now, self.released = 0.0, False
 
     def isOpened(self):
@@ -20,7 +20,7 @@ class FakeCamera:
             return False, None
         self.left -= 1
         self.now += 1 / 30
-        return True, np.full((720, 1280, 3), 100, np.uint8)
+        return True, np.full(self.shape, 100, np.uint8)
 
     def release(self):
         self.released = True
@@ -34,6 +34,7 @@ def screen(monkeypatch):
         keep = 60
         visible = (1,)
         frames: list[np.ndarray] = []
+        closed: list[str] = []
 
         def plug_in(self, camera):
             monkeypatch.setattr(cv2, "VideoCapture", lambda index: camera)
@@ -42,6 +43,7 @@ def screen(monkeypatch):
 
     s = Screen()
     s.frames = []
+    s.closed = []
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setattr(cv2, "currentUIFramework", lambda: "TEST")
     monkeypatch.setattr(cv2, "imshow", lambda _, frame: s.frames.append(frame))
@@ -53,7 +55,7 @@ def screen(monkeypatch):
         "getWindowProperty",
         lambda *_: s.visible[min(len(s.frames), len(s.visible)) - 1],
     )
-    monkeypatch.setattr(cv2, "destroyAllWindows", lambda: None)
+    monkeypatch.setattr(cv2, "destroyWindow", lambda name: s.closed.append(name))
     return s
 
 
@@ -93,8 +95,16 @@ def test_uses_measured_frame_rate(screen):
     assert em.magnify_camera((1, 14), mode="color") == 60
     screen.frames.clear()
     screen.plug_in(FakeCamera())
-    with pytest.raises(ValueError, match=r"fps/2 \(15 Hz\)"):
+    with pytest.raises(ValueError, match=r"camera ran at 30\.0 fps.*fps/2 \(15 Hz\)"):
         em.magnify_camera((1, 16), mode="color")
+
+
+def test_portrait_camera_scales_by_longest_side(screen):
+    screen.keep = 5
+    screen.plug_in(FakeCamera(shape=(1280, 720, 3)))
+    assert em.magnify_camera((0.5, 2), mode="color") == 5
+    assert screen.frames[-1].shape == (640, 360, 3)
+    assert len(screen.closed) == 1
 
 
 def test_camera_problems(screen):

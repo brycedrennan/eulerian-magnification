@@ -39,9 +39,15 @@ def test_magnify_options(tmp_path):
     src, dst = tmp_path / "in.avi", tmp_path / "out.avi"
     em.write_video(src, FPS, wobbling_blob(1.0))
     args = ["magnify", str(src), str(dst), "--freq", "1", "2"]
-    result = runner.invoke(app, [*args, "--side-by-side", "--stabilize", "--color"])
+    result = runner.invoke(
+        app, [*args, "--side-by-side", "--stabilize", "--color", "--level", "2"]
+    )
     assert result.exit_code == 0, result.output
     assert next(em.read_video(dst)[1]).shape == (SIZE, 2 * SIZE, 3)
+
+    bad = runner.invoke(app, [*args, "--level", "6"])
+    assert bad.exit_code == 1
+    assert "--level is only used with --color" in bad.stderr
 
 
 def test_user_errors_are_one_line(tmp_path):
@@ -81,9 +87,46 @@ def test_camera_options(monkeypatch):
         "eulerian_magnification.cli.magnify_camera",
         lambda *args, **options: calls.append((args, options)),
     )
-    args = ["camera", "--freq", "1", "2", "-x", "9", "--color", "--side-by-side"]
+    args = [
+        "camera",
+        "--freq",
+        "1",
+        "2",
+        "-x",
+        "9",
+        "--color",
+        "--side-by-side",
+        "--stabilize",
+    ]
     assert runner.invoke(app, [*args, "--camera", "1"]).exit_code == 0
-    assert calls == [(((1, 2), 9, "color"), {"side_by_side": True, "camera": 1})]
+    assert calls == [
+        (((1, 2), 9, "color"), {"side_by_side": True, "stabilize": True, "camera": 1})
+    ]
+
+
+def test_version_and_frequency_options(tmp_path):
+    ver = runner.invoke(app, ["--version"])
+    assert ver.exit_code == 0
+    assert ver.output.strip() == f"eulerian-magnify {em.__version__}"
+
+    src = tmp_path / "in.avi"
+    em.write_video(src, FPS, wobbling_blob(1.2, shift=1))
+    result = runner.invoke(
+        app, ["frequencies", str(src), "--min-freq", "1.0", "--top", "1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert len(result.output.strip().splitlines()) == 1
+    assert result.output.split()[0] == "1.20"
+
+
+def test_keyboard_interrupt_exits_cleanly(monkeypatch):
+    def stop(*_args, **_options):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("eulerian_magnification.cli.magnify_camera", stop)
+    result = runner.invoke(app, ["camera", "--freq", "1", "2"])
+    assert result.exit_code == 130
+    assert result.stderr == "Interrupted.\n"
 
 
 @pytest.mark.parametrize("total", [FRAMES, None])

@@ -1,13 +1,20 @@
+import errno
 import os
 import shutil
 import stat
+import subprocess
 import warnings
 
 import cv2
 import numpy as np
 import pytest
 
-from eulerian_magnification.io import count_frames, read_video, write_video
+from eulerian_magnification.io import (
+    _video_delay,
+    count_frames,
+    read_video,
+    write_video,
+)
 from tests.base import needs_ffmpeg, probe, run_ffmpeg, wobbling_blob
 
 
@@ -340,3 +347,63 @@ def test_count_frames(tmp_path, monkeypatch, count, file_fps, expected):
 
     monkeypatch.setattr("eulerian_magnification.io._open", lambda _: Capture())
     assert count_frames(tmp_path, 30) == expected
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b'{"streams": [{"start_time": "N/A"}], "format": {"start_time": "0.0"}}',
+        b"not json",
+    ],
+)
+def test_video_delay_handles_bad_ffprobe_output(monkeypatch, stdout):
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_, **__: subprocess.CompletedProcess([], 0, stdout=stdout),
+    )
+    assert _video_delay("any.mp4") == 0
+
+
+def test_video_delay_handles_ffprobe_failure(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/ffprobe")
+
+    def fail(*_, **__):
+        raise subprocess.CalledProcessError(1, "ffprobe")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert _video_delay("any.mp4") == 0
+
+
+def test_ffmpeg_writer_handles_windows_einval_pipe(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/ffmpeg")
+
+    class FakeStdin:
+        def write(self, _data):
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        def close(self):
+            pass
+
+    class FakePopen:
+        def __init__(self, _cmd, **_kw):
+            self.stdin = FakeStdin()
+            self._stderr = _kw["stderr"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def wait(self):
+            self._stderr.write(b"encoder failed\n")
+            return 1
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    with pytest.raises(OSError, match="encoder failed"):
+        write_video(tmp_path / "out.mp4", 25, [np.zeros((32, 32, 3), np.uint8)] * 2)

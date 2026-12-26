@@ -17,7 +17,7 @@ def stabilize_frames(frames: Iterable[np.ndarray]) -> Iterator[np.ndarray]:
     no longer matches (a cut, or the camera turned away), it becomes the new one to line up with.
     """
     anchor = None  # gray image and points in it that frames are lined up with
-    affine, view = np.eye(2, 3), np.empty(0)
+    affine, view, ones = np.eye(2, 3), np.empty(0), np.empty(0, np.uint8)
     resets = 0
     for frame in frames:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -32,10 +32,12 @@ def stabilize_frames(frames: Iterable[np.ndarray]) -> Iterator[np.ndarray]:
             anchor = (gray, points) if usable else None
         else:
             affine = found
+            if ones.shape != gray.shape:
+                ones = np.ones_like(gray)
             # Linear, because OpenCV's cubic is off by up to 0.045 pixels, which gets magnified.
             size, inverse = gray.shape[::-1], cv2.WARP_INVERSE_MAP
             visible = cv2.warpAffine(
-                np.ones_like(gray), affine, size, flags=cv2.INTER_NEAREST | inverse
+                ones, affine, size, flags=cv2.INTER_NEAREST | inverse
             )
             warped = cv2.warpAffine(
                 frame,
@@ -44,7 +46,8 @@ def stabilize_frames(frames: Iterable[np.ndarray]) -> Iterator[np.ndarray]:
                 flags=cv2.INTER_LINEAR | inverse,
                 borderMode=cv2.BORDER_REPLICATE,
             )
-            view = np.where(visible[..., None], warped, view)
+            view = view.copy()
+            cv2.copyTo(warped, visible, view)
         yield view
     if resets:
         warnings.warn(

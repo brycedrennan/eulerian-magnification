@@ -1,3 +1,4 @@
+import errno
 import json
 import math
 import os
@@ -265,6 +266,11 @@ def _ffmpeg_writer(
             stdin.close()
         except BrokenPipeError:  # ffmpeg quit early; its log says why
             broken = True
+        except OSError as error:  # Windows raises EINVAL on a closed subprocess pipe
+            if error.errno != errno.EINVAL:
+                process.kill()
+                raise
+            broken = True
         except BaseException:
             process.kill()
             raise
@@ -285,9 +291,10 @@ def _video_delay(path: str) -> float:
         return 0
     command = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json"]
     command += ["-show_entries", "stream=start_time:format=start_time", path]
-    info = json.loads(subprocess.run(command, capture_output=True, check=True).stdout)
     try:
+        output = subprocess.run(command, capture_output=True, check=True).stdout
+        info = json.loads(output)
         video, file = info["streams"][0]["start_time"], info["format"]["start_time"]
         return float(video) - float(file)
-    except (KeyError, IndexError):  # raw streams have no times
+    except (KeyError, IndexError, ValueError, subprocess.CalledProcessError):
         return 0

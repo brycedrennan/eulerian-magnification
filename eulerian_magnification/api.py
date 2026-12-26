@@ -5,7 +5,8 @@ from typing import Literal
 
 import cv2
 import numpy as np
-from scipy.signal import detrend
+import scipy.fft
+from scipy.signal import detrend, find_peaks
 
 from eulerian_magnification.color import magnify_color
 from eulerian_magnification.io import count_frames, read_video, write_video
@@ -76,6 +77,10 @@ def magnify(
     """
     if Path(dst).exists() and Path(src).samefile(dst):
         raise ValueError("source and destination must be different files")
+    if not 0 < freq[0] < freq[1]:
+        raise ValueError(
+            f"need 0 < freq_min < freq_max, got {freq[0]:g}-{freq[1]:g} Hz"
+        )
     fps, frames = read_video(src)
     magnified = magnify_frames(frames, fps, freq, amplification, mode, **options)
     if progress:
@@ -108,7 +113,7 @@ def find_frequencies(
                 )
             frame = frame[y : y + h, x : x + w]
         luma = cv2.cvtColor(frame.astype(np.float32), cv2.COLOR_BGR2GRAY)
-        while luma.shape[1] > 64:
+        while max(luma.shape) > 64:
             luma = cv2.pyrDown(luma)
         small.append(luma)
     if len(small) < 2:
@@ -120,18 +125,17 @@ def find_frequencies(
     del small
     # Subtracting a constant only changes DC and makes static pixels exactly zero.
     pixels -= pixels[0].copy()
-    pixels = detrend(pixels, axis=0, overwrite_data=True)
-    power = (np.abs(np.fft.rfft(pixels, axis=0)) ** 2).sum(1)
+    pixels = detrend(pixels, axis=0, overwrite_data=True).astype(np.float32, copy=False)
+    pixels *= np.hanning(len(pixels)).astype(np.float32)[:, None]
+    power = (np.abs(scipy.fft.rfft(pixels, axis=0)) ** 2).sum(1)
     power[0] = 0
-    freqs = np.fft.rfftfreq(len(pixels), 1 / fps)
+    freqs = scipy.fft.rfftfreq(len(pixels), 1 / fps)
 
-    usable = (freqs >= min_freq) & (power > 0)
-    usable[:2] = False  # one cycle in the whole video is drift, not a rhythm
+    # Bin 0 is DC and bin 1 is one cycle in the whole video (drift, not a rhythm).
     peaks = [
-        i
-        for i in np.flatnonzero(usable)
-        if power[i] >= power[max(i - 1, 0)]
-        and power[i] >= power[min(i + 1, len(power) - 1)]
+        int(i)
+        for i in find_peaks(power)[0]
+        if i >= 2 and freqs[i] >= min_freq and power[i] > 0
     ]
     peaks.sort(key=lambda i: power[i], reverse=True)
     if not peaks:

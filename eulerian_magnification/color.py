@@ -54,12 +54,18 @@ def magnify_color(
     `chroma_attenuation` scales the color part of the change (0 = brightness only).
     """
     bandpass = Bandpass(fps, freq_min, freq_max, order)
-    for frame in frames:
-        yiq = to_yiq(frame)
-        small = yiq
-        for _ in range(level):
-            small = cv2.pyrDown(small)
-        delta = amplification * bandpass(small)
-        delta[..., 1:] *= chroma_attenuation
-        delta = cv2.resize(delta, yiq.shape[1::-1], interpolation=cv2.INTER_LINEAR)
-        yield from_yiq(yiq + delta)
+    if level < 0:
+        raise ValueError(f"level must be non-negative, got {level}")
+
+    def _magnify() -> Iterator[np.ndarray]:
+        for frame in frames:
+            yiq = to_yiq(frame)
+            small = yiq
+            for _ in range(level):
+                small = cv2.pyrDown(small)
+            delta = amplification * bandpass(small)
+            delta[..., 1:] *= chroma_attenuation
+            delta = cv2.resize(delta, yiq.shape[1::-1], interpolation=cv2.INTER_LINEAR)
+            yield from_yiq(yiq + delta)
+
+    return _magnify()

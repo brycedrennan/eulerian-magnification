@@ -8,6 +8,7 @@ http://people.csail.mit.edu/nwadhwa/riesz-pyramid/
 """
 
 import functools
+import math
 from collections.abc import Iterable, Iterator
 
 import cv2
@@ -25,7 +26,7 @@ from eulerian_magnification.pyramid import (
 _EPS = 1e-9
 
 
-@functools.cache
+@functools.lru_cache(maxsize=64)
 def _riesz_kernels(shape: tuple[int, ...]) -> tuple[np.ndarray, np.ndarray]:
     """Frequency responses of the Riesz transform: -i * w / |w|, per axis."""
     wy = scipy.fft.fftfreq(shape[0])[:, None]
@@ -70,11 +71,11 @@ class _Level:
         q_r = r * pr + x * px + y * py
         q_x = pr * x - r * px
         q_y = pr * y - r * py
-        q_xy = np.sqrt(q_x**2 + q_y**2) + _EPS
-        q_amp = np.sqrt(q_r**2 + q_xy**2)
-        dphase = np.arccos(np.clip(q_r / q_amp, -1, 1))
-        self.phase_cos += dphase * q_x / q_xy
-        self.phase_sin += dphase * q_y / q_xy
+        q_xy = cv2.magnitude(q_x, q_y) + _EPS
+        q_amp, dphase = cv2.cartToPolar(q_r, q_xy)
+        scale = dphase / q_xy
+        self.phase_cos += scale * q_x
+        self.phase_sin += scale * q_y
 
         # Band-pass the accumulated phase in time, then smooth it in space, trusting
         # strong edges (high amplitude) over flat noisy areas.
@@ -92,9 +93,9 @@ class _Level:
         # Shift the band's phase by the amplified phase.
         pc *= amplification
         ps *= amplification
-        mag = np.sqrt(pc**2 + ps**2) + _EPS
-        sin_over_mag = np.sin(mag) / mag
-        return np.cos(mag) * r - sin_over_mag * (pc * x + ps * y)
+        mag = cv2.magnitude(pc, ps) + _EPS
+        cos_mag, sin_mag = cv2.polarToCart(None, mag)  # ty: ignore[no-matching-overload]
+        return cos_mag * r - (sin_mag / mag) * (pc * x + ps * y)
 
 
 def magnify_motion(
@@ -112,18 +113,33 @@ def magnify_motion(
 
     Only luminance is processed; color passes through untouched.
     """
-    state: list[_Level] = []
-    for frame in frames:
-        yiq = to_yiq(frame)
-        levels = levels or default_levels(yiq.shape)
-        bands = build_laplacian(np.ascontiguousarray(yiq[..., 0]), levels)
-        if not state:
-            state = [_Level(b, fps, freq_min, freq_max, order) for b in bands[:-1]]
-            yield frame
-            continue
-        bands[:-1] = [
-            s.magnify(b, amplification, sigma)
-            for s, b in zip(state, bands[:-1], strict=True)
-        ]
-        yiq[..., 0] = collapse_laplacian(bands)
-        yield from_yiq(yiq)
+    Bandpass(fps, freq_min, freq_max, order)
+    if levels is not None and levels < 2:
+        raise ValueError(f"levels must be at least 2, got {levels}")
+    if not 0 < sigma < math.inf:
+        raise ValueError(f"sigma must be a positive number, got {sigma}")
+
+    def _magnify() -> Iterator[np.ndarray]:
+        state: list[_Level] = []
+        resolved_levels = levels
+        for frame in frames:
+            yiq = to_yiq(frame)
+            if resolved_levels is None:
+                resolved_levels = default_levels(yiq.shape)
+                if resolved_levels < 2:
+                    raise ValueError(
+                        f"frame is too small for motion magnification: {yiq.shape[1]}x{yiq.shape[0]}"
+                    )
+            bands = build_laplacian(np.ascontiguousarray(yiq[..., 0]), resolved_levels)
+            if not state:
+                state = [_Level(b, fps, freq_min, freq_max, order) for b in bands[:-1]]
+                yield frame
+                continue
+            bands[:-1] = [
+                s.magnify(b, amplification, sigma)
+                for s, b in zip(state, bands[:-1], strict=True)
+            ]
+            yiq[..., 0] = collapse_laplacian(bands)
+            yield from_yiq(yiq)
+
+    return _magnify()

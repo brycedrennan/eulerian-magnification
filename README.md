@@ -70,7 +70,7 @@ you see nothing.
 | Looking for | Start with | Then |
 |---|---|---|
 | Pulse, as color in a face | `--color --freq 0.8 2 -x 50` (48-120 per minute) | Narrow to the real rate: `--freq 0.83 1` for 50-60 per minute |
-| Pulse, newborn | `--color --freq 2.3 2.7 -x 150` (138-162 per minute) | Cleaner from Python with `level=6` |
+| Pulse, newborn | `--color --freq 2.3 2.7 -x 150` (138-162 per minute) | Cleaner with `--level 6` |
 | Breathing, baby | `--freq 0.4 3 -x 20` | |
 | Breathing, adult | `--freq 0.15 0.5 -x 20` (9-30 per minute) | Record at least 30 seconds |
 | Vibration | A narrow range around the known frequency, `-x 50` | Lower `-x` if edges tear |
@@ -95,8 +95,7 @@ strengthens color and brightness changes instead ([Wu et al. 2012](https://peopl
 `--stabilize`. Stabilizing holds still whatever fills most of the picture, so don't use it on a close-up of the thing
 you want to magnify.
 
-**Color mode looks blotchy.** Narrow `--freq`, or blur more from Python: `em.magnify(..., mode="color", level=6)`
-(the default is 4).
+**Color mode looks blotchy.** Narrow `--freq`, or blur more with `--level 6` (the default is 4).
 
 **Nothing seems to happen.** Check that the rhythm is inside `--freq`, then raise `-x`. Use good light and let the
 subject fill the frame.

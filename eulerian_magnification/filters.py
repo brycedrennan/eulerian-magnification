@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import scipy.signal
 
@@ -11,10 +13,14 @@ class Bandpass:
     """
 
     def __init__(self, fps: float, freq_min: float, freq_max: float, order: int = 1):
+        if not 0 < fps < math.inf:
+            raise ValueError(f"fps must be a positive number, got {fps}")
         if not 0 < freq_min < freq_max < fps / 2:
             raise ValueError(
                 f"need 0 < freq_min < freq_max < fps/2 ({fps / 2:g} Hz), got {freq_min}-{freq_max} Hz"
             )
+        if order < 1:
+            raise ValueError(f"order must be at least 1, got {order}")
         sos = scipy.signal.butter(
             order, [freq_min, freq_max], btype="bandpass", fs=fps, output="sos"
         )

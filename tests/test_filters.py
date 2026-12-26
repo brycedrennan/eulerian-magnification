@@ -30,3 +30,15 @@ def test_keeps_float32():
 def test_rejects_band_above_nyquist():
     with pytest.raises(ValueError, match="fps/2"):
         Bandpass(30, 1, 20)
+
+
+@pytest.mark.parametrize("fps", [0, -1, float("nan"), float("inf")])
+def test_rejects_bad_fps(fps):
+    with pytest.raises(ValueError, match="fps must be a positive number"):
+        Bandpass(fps, 1, 2)
+
+
+@pytest.mark.parametrize("order", [0, -1])
+def test_rejects_non_positive_order(order):
+    with pytest.raises(ValueError, match="order must be at least 1"):
+        Bandpass(30, 1, 2, order=order)

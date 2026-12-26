@@ -2,6 +2,7 @@ import os
 import sys
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from itertools import islice
 
 import cv2
@@ -44,11 +45,17 @@ def magnify_camera(freq: tuple[float, float], *args, camera: int = 0, **options)
         if count < 30:
             return shown
         fps = count / (time.perf_counter() - start)
+        if freq[1] >= fps / 2:
+            raise ValueError(
+                f"camera ran at {fps:.1f} fps: need freq_max < fps/2 ({fps / 2:g} Hz), "
+                f"got {freq[0]:g}-{freq[1]:g} Hz"
+            )
         live = magnify_frames(frames, fps, freq, *args, **options)
         return shown + sum(1 for _ in _show(live))
     finally:
         capture.release()
-        cv2.destroyAllWindows()
+        with suppress(cv2.error):
+            cv2.destroyWindow(_WINDOW)
 
 
 def _require_window() -> None:
@@ -69,8 +76,9 @@ def _camera_frames(capture: cv2.VideoCapture) -> Iterator[np.ndarray]:
         if not ok:
             raise OSError("the camera stopped sending video")
         height, width = frame.shape[:2]
-        if width > _MAX_WIDTH:
-            size = _MAX_WIDTH, round(height * _MAX_WIDTH / width)
+        scale = _MAX_WIDTH / max(width, height)
+        if scale < 1:
+            size = round(width * scale), round(height * scale)
             frame = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
         yield frame
 

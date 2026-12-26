@@ -131,3 +131,23 @@ def test_magnify_keeps_audio(tmp_path):
     em.write_video(src, FPS, wobbling_blob(1.0), audio_from=tone)
     assert em.magnify(src, dst, (0.5, 2.0), 10) == FRAMES
     assert [s["codec_name"] for s in probe(dst)] == ["h264", "aac"]
+
+
+def test_magnify_rejects_bad_band_before_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "eulerian_magnification.api.read_video",
+        lambda _: pytest.fail("video opened"),
+    )
+    with pytest.raises(ValueError, match="need 0 < freq_min < freq_max"):
+        em.magnify(tmp_path / "in.avi", tmp_path / "out.avi", (3.0, 1.0))
+
+
+def test_find_frequencies_excludes_nyquist_and_handles_portrait(tmp_path):
+    path = tmp_path / "tall.avi"
+    # Alternating frames create energy right at Nyquist (FPS / 2); portrait shape checks max(H, W).
+    frames = [
+        np.full((256, 32, 3), 120 + (4 if i % 2 else -4), np.uint8) for i in range(60)
+    ]
+    em.write_video(path, FPS, frames)
+    found = em.find_frequencies(path)
+    assert all(hz < FPS / 2 for hz, _ in found)
