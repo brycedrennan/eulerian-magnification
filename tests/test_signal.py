@@ -108,3 +108,21 @@ def test_hotspot_power_spectrum_boosts_localized_rhythm_snr():
     # Peak frequency matches 0.4 Hz with high SNR.
     peak_idx = int(np.argmax(power[2:])) + 2
     assert float(freqs[peak_idx]) == pytest.approx(0.4, abs=0.08)
+
+
+def test_hotspot_power_spectrum_cancels_global_iframe_flicker():
+    rng = np.random.default_rng(1)
+    fps = 15.0
+    n = 120
+    t = np.arange(n) / fps
+    # Full-frame 1.0 Hz I-frame pulse + localized 0.5 Hz chest breathing.
+    frames = rng.normal(80.0, 1.5, (n, 32, 32)).astype(np.float32)
+    frames += (10.0 * np.sin(2 * np.pi * 1.0 * t))[:, None, None]
+    frames[:, 12:20, 12:20] += (5.0 * np.sin(2 * np.pi * 0.5 * t))[:, None, None]
+
+    freqs, power, hotspot = hotspot_power_spectrum(
+        frames, fps, 0.25, 1.2, cancel_global_flicker=True
+    )
+    assert hotspot is not None
+    peak_idx = int(np.argmax(power[2:])) + 2
+    assert float(freqs[peak_idx]) == pytest.approx(0.5, abs=0.08)

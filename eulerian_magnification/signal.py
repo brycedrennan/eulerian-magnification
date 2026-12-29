@@ -164,25 +164,32 @@ def hotspot_power_spectrum(
     fps: float,
     f_lo: float,
     f_hi: float,
+    *,
+    cancel_global_flicker: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """Compute `(freqs, power, hotspot_map)` from a stack of small float32 frames.
 
     For 2-D spatial stacks, identifies pixels carrying localized in-band rhythm energy
     and re-weights the spectrum toward them so static background sensor noise does not
-    dilute SNR. Returns `hotspot_map` normalized to `[0, 1]` when a localized hotspot is
-    present, else `None`.
+    dilute SNR. When `cancel_global_flicker=True`, removes full-frame common-mode
+    compression/I-frame pulsing via per-frequency spatial median subtraction before
+    scoring hotspots and computing the weighted spectrum.
     """
     stack = np.asarray(frames, dtype=np.float32)
     n = len(stack)
     if n < 4:
         return np.array([], np.float64), np.array([], np.float64), None
 
+    is_spatial = stack.ndim >= 3 and stack.shape[1] * stack.shape[2] >= 16
+    if cancel_global_flicker and is_spatial:
+        stack = stack - stack.mean(axis=(1, 2), keepdims=True)
+
     window = np.hanning(n).astype(np.float32).reshape((-1,) + (1,) * (stack.ndim - 1))
     detrended = detrend(stack, axis=0, type="linear") * window
     freqs = scipy.fft.rfftfreq(n, d=1.0 / fps)
     spec_px = np.abs(scipy.fft.rfft(detrended, axis=0)) ** 2
 
-    if spec_px.ndim < 3 or spec_px.shape[1] * spec_px.shape[2] < 16:
+    if not is_spatial:
         axes = tuple(range(1, spec_px.ndim))
         power = spec_px.mean(axis=axes) if axes else spec_px
         return freqs, np.asarray(power, dtype=np.float64), None
@@ -192,19 +199,29 @@ def hotspot_power_spectrum(
         power = spec_px.mean(axis=(1, 2))
         return freqs, np.asarray(power, dtype=np.float64), None
 
-    band_energy = spec_px[in_band].sum(axis=0)
+    if cancel_global_flicker:
+        # Full-frame H.264/H.265 I-frame refreshes lift the spatial median at the keyframe
+        # rate across the whole scene; subtracting/normalizing by it leaves only localized motion.
+        bg_spec = np.median(spec_px, axis=(1, 2), keepdims=True)
+        excess_px = np.maximum(0.0, spec_px - bg_spec)
+        rel_in_band = excess_px[in_band] / (bg_spec[in_band] + 1e-6)
+        band_energy = rel_in_band.max(axis=0)
+    else:
+        excess_px = spec_px
+        band_energy = spec_px[in_band].sum(axis=0)
+
     med = float(np.median(band_energy))
     p95 = float(np.percentile(band_energy, 95))
     if p95 <= max(med * 2.5, 1e-8):
-        power = spec_px.mean(axis=(1, 2))
+        power = excess_px.mean(axis=(1, 2))
         return freqs, np.asarray(power, dtype=np.float64), None
 
     weights = np.clip((band_energy - med) / max(p95 - med, 1e-8), 0.0, 1.0) ** 2
     w_sum = float(weights.sum())
     if w_sum <= 1e-8:
-        power = spec_px.mean(axis=(1, 2))
+        power = excess_px.mean(axis=(1, 2))
         return freqs, np.asarray(power, dtype=np.float64), None
 
-    power = (spec_px * weights[None, :, :]).sum(axis=(1, 2)) / w_sum
+    power = (excess_px * weights[None, :, :]).sum(axis=(1, 2)) / w_sum
     hotspot = (weights / max(float(weights.max()), 1e-8)).astype(np.float32)
     return freqs, np.asarray(power, dtype=np.float64), hotspot

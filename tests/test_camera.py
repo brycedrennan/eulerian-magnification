@@ -217,6 +217,26 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
         assert st["split_pos"] is None
         assert st["vitals"] is False
 
+        # Native-resolution ROI zoom promotes a drawn region into a zoomed crop and clears cleanly.
+        _, st = _http_json(
+            f"{url}api/config", {"zoom_roi": True, "region": [120, 60, 160, 120]}
+        )
+        assert st["zoom_roi"] is True
+        assert st["region"] is None
+        _wait_for_frames(url, st["frames"] + 3)
+        _, st = _http_json(f"{url}api/state")
+        assert st["zoom_factor"] > 1.5
+        _, st = _http_json(f"{url}api/config", {"region": None, "zoom_roi": False})
+        _wait_for_frames(url, st["frames"] + 2)
+        _, st = _http_json(f"{url}api/state")
+        assert st["zoom_factor"] == pytest.approx(1.0)
+
+        # Baby preset activates baby tracking + native zoom.
+        _, st = _http_json(f"{url}api/preset", {"name": "baby-breathing"})
+        assert st["baby_track"] is True
+        assert st["zoom_roi"] is True
+        _, st = _http_json(f"{url}api/config", {"baby_track": False, "zoom_roi": False})
+
         # High frequency above Nyquist produces a warning instead of crashing.
         _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
         time.sleep(0.05)

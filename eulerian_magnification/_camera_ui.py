@@ -484,7 +484,7 @@ HTML = """<!doctype html>
     </div>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
-      <span>Keys: Space pause · X x-ray · W wipe · F face · T flow · A auto · R rec</span>
+      <span>Keys: Space pause · X x-ray · W wipe · Z zoom · F face · B baby · T flow · R rec</span>
     </div>
 
     <div class="spec-card">
@@ -515,9 +515,7 @@ HTML = """<!doctype html>
         <button class="mode-btn" data-preset="breathing"><strong>Breathing</strong><small>Chest motion</small></button>
         <button class="mode-btn" data-preset="vibration"><strong>Vibration</strong><small>0.8–8 Hz motion</small></button>
         <button class="mode-btn" data-preset="vitals"><strong>Vitals</strong><small>Pulse + breath</small></button>
-      </div>
-      <div class="btn-row" style="margin-top:6px">
-        <button data-preset="baby-breathing" style="font-size:12px;padding:4px 9px">Baby breathing</button>
+        <button class="mode-btn" data-preset="baby-breathing" style="grid-column:1 / -1"><strong>Baby Monitor</strong><small>Crib detection + breathing lock + native zoom</small></button>
       </div>
     </div>
 
@@ -526,8 +524,10 @@ HTML = """<!doctype html>
       <div class="toggles">
         <button id="xray-btn" class="toggle-btn" title="Glow per-pixel rhythm energy">X-Ray</button>
         <button id="split-btn" class="toggle-btn" title="Draggable before/after wipe">Split wipe</button>
+        <button id="zoom-btn" class="toggle-btn" title="Crop ROI/baby from native 4K/2K sensor resolution">Native zoom</button>
         <button id="side-btn" class="toggle-btn">Side-by-side</button>
         <button id="pause-btn" class="toggle-btn">Pause</button>
+        <button id="clear-roi-btn" class="toggle-btn">Clear ROI</button>
       </div>
     </div>
 
@@ -548,7 +548,9 @@ HTML = """<!doctype html>
         <button id="auto-btn" class="toggle-btn">Auto-tune Hz</button>
         <button id="denoise-btn" class="toggle-btn">Denoise</button>
         <button id="face-btn" class="toggle-btn">Face mask</button>
+        <button id="baby-btn" class="toggle-btn" title="Detect baby in crib + lock breathing chest spot">Baby detect</button>
         <button id="flow-btn" class="toggle-btn" title="Advect color filter along dense optical flow">Flow track</button>
+        <button id="outline-btn" class="toggle-btn">Show outline</button>
       </div>
       <div class="mono" id="face-status" style="margin-top:6px"></div>
     </div>
@@ -610,9 +612,7 @@ HTML = """<!doctype html>
 
         <div class="toggles">
           <button id="skin-btn" class="toggle-btn">Skin only</button>
-          <button id="outline-btn" class="toggle-btn">Show outline</button>
           <button id="stab-btn" class="toggle-btn">Stabilize</button>
-          <button id="clear-roi-btn" class="toggle-btn">Clear ROI</button>
         </div>
 
         <div class="field">
@@ -767,11 +767,14 @@ function renderHero(s) {
   } else if (s.face_mask && !s.faces_detected) {
     text = "Face the camera";
     cls = "hero-sub warn";
+  } else if (s.baby_track && !s.baby_detected && !s.breathing_spot_locked) {
+    text = "Scanning crib for baby / breathing…";
   } else if (s.warning && s.warning.toLowerCase().includes("dark")) {
     text = "More light helps";
     cls = "hero-sub warn";
   } else if (s.locked_hz) {
-    text = snr >= 7 ? `Locked · SNR ${snr}×` : `Fair lock · SNR ${snr}×`;
+    const zTxt = s.zoom_factor && s.zoom_factor > 1.1 ? ` · ${s.zoom_factor}× zoom` : "";
+    text = (snr >= 7 ? `Locked · SNR ${snr}×` : `Fair lock · SNR ${snr}×`) + zTxt;
     cls = snr >= 7 ? "hero-sub ok" : "hero-sub";
   } else if (s.auto_tune) {
     text = "Locking onto rhythm…";
@@ -854,11 +857,13 @@ function render(s) {
   $("auto-btn").classList.toggle("active", s.auto_tune);
   $("denoise-btn").classList.toggle("active", s.denoise);
   $("face-btn").classList.toggle("active", s.face_mask);
+  $("baby-btn").classList.toggle("active", s.baby_track);
   $("skin-btn").classList.toggle("active", s.face_mask && s.skin_only);
   $("flow-btn").classList.toggle("active", s.mode === "color" && s.track_motion);
-  $("outline-btn").classList.toggle("active", s.face_mask && s.face_overlay);
+  $("outline-btn").classList.toggle("active", (s.face_mask || s.baby_track) && s.face_overlay);
   $("xray-btn").classList.toggle("active", s.xray);
   $("split-btn").classList.toggle("active", s.split_pos !== null);
+  $("zoom-btn").classList.toggle("active", s.zoom_roi);
   $("side-btn").classList.toggle("active", s.side_by_side);
   $("stab-btn").classList.toggle("active", s.stabilize);
   $("pause-btn").classList.toggle("active", s.paused);
@@ -866,6 +871,13 @@ function render(s) {
 
   const parts = [];
   if (s.face_mask) parts.push(s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "searching for face…");
+  if (s.baby_track) {
+    if (s.baby_detected && s.breathing_spot_locked) parts.push("baby + chest locked");
+    else if (s.breathing_spot_locked) parts.push("breathing spot locked");
+    else if (s.baby_detected) parts.push("baby found · locking breath…");
+    else parts.push("scanning crib…");
+  }
+  if (s.zoom_factor && s.zoom_factor > 1.1) parts.push(`${s.zoom_factor}× native zoom`);
   if (s.mode === "color" && s.track_motion) parts.push("POS + flow tracking");
   if (s.vitals) parts.push("dual pulse + breath");
   $("face-status").textContent = parts.length ? parts.join(" · ") : "Whole-frame tracking";
@@ -1397,6 +1409,19 @@ function bindControls() {
     waveSeq = 0;
     updateConfig({ face_mask: !state.face_mask }, true);
   });
+  $("baby-btn").addEventListener("click", () => {
+    if (!state) return;
+    specCols = [];
+    specSeq = 0;
+    waveSamples = [];
+    waveSeq = 0;
+    const next = !state.baby_track;
+    updateConfig(next ? { baby_track: true, face_mask: false, zoom_roi: true } : { baby_track: false }, true);
+  });
+  $("zoom-btn").addEventListener("click", () => {
+    if (!state) return;
+    updateConfig({ zoom_roi: !state.zoom_roi }, true);
+  });
   $("skin-btn").addEventListener("click", () => {
     if (!state) return;
     specCols = [];
@@ -1412,7 +1437,7 @@ function bindControls() {
   });
   $("outline-btn").addEventListener("click", () => {
     if (!state) return;
-    updateConfig({ face_mask: true, face_overlay: !state.face_overlay }, true);
+    updateConfig({ face_overlay: !state.face_overlay }, true);
   });
   $("xray-btn").addEventListener("click", () => state && updateConfig({ xray: !state.xray }, true));
   $("split-btn").addEventListener("click", () => {
@@ -1521,6 +1546,8 @@ function bindControls() {
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
     else if (e.key === "x" || e.key === "X") $("xray-btn").click();
     else if (e.key === "w" || e.key === "W") $("split-btn").click();
+    else if (e.key === "z" || e.key === "Z") $("zoom-btn").click();
+    else if (e.key === "b" || e.key === "B") $("baby-btn").click();
     else if (e.key === "f" || e.key === "F") $("face-btn").click();
     else if (e.key === "t" || e.key === "T") $("flow-btn").click();
     else if (e.key === "s" || e.key === "S") $("side-btn").click();

@@ -32,6 +32,13 @@ from eulerian_magnification.api import (
     _peak_freq,
     _validate_region,
 )
+from eulerian_magnification.baby import (
+    BabyTracker,
+    BreathingSpot,
+    PersonBox,
+    build_baby_mask,
+    draw_baby_overlay,
+)
 from eulerian_magnification.face import FaceTracker, draw_face_overlay
 from eulerian_magnification.filters import Bandpass, merge_bands
 from eulerian_magnification.io import _writer
@@ -56,7 +63,7 @@ _AUTO_SNR_MIN = 3.5
 _PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
     "pulse": (0.65, 3.0),
     "breathing": (0.15, 0.8),
-    "baby-breathing": (0.3, 3.5),
+    "baby-breathing": (0.25, 1.15),
     "vibration": (0.5, 10.0),
     "vitals": (0.65, 2.8),
 }
@@ -120,6 +127,48 @@ def _open_capture(source: CameraSource) -> cv2.VideoCapture:
     return cap
 
 
+def _stream_nominal_fps(cap: cv2.VideoCapture, source: CameraSource) -> float | None:
+    """Return nominal FPS reported by a network stream when sane, preventing TCP burst resets."""
+    if not _is_network_stream(source):
+        return None
+    with suppress(cv2.error, AttributeError, TypeError, ValueError):
+        fps = float(cap.get(cv2.CAP_PROP_FPS))
+        if 4.0 <= fps <= 65.0:
+            return fps
+    return None
+
+
+def _crop_native_box(
+    raw_frame: np.ndarray, box_norm: tuple[float, float, float, float]
+) -> tuple[np.ndarray, tuple[float, float, float, float], float]:
+    """Crop `raw_frame` at native resolution matching its aspect ratio around `box_norm`."""
+    fh, fw = raw_frame.shape[:2]
+    nx, ny, nw, nh = box_norm
+    cx = min(1.0, max(0.0, nx + 0.5 * nw))
+    cy = min(1.0, max(0.0, ny + 0.5 * nh))
+    # Preserve frame aspect ratio while keeping at least 160px on the longest cropped side.
+    min_frac = min(1.0, 160.0 / max(fw, 1))
+    frac = min(1.0, max(nw, nh, min_frac))
+    cw = max(8, min(fw, round(frac * fw)))
+    ch = max(8, min(fh, round(frac * fh)))
+    x1 = max(0, min(fw - cw, round(cx * fw - cw / 2)))
+    y1 = max(0, min(fh - ch, round(cy * fh - ch / 2)))
+    crop = raw_frame[y1 : y1 + ch, x1 : x1 + cw]
+    actual = (x1 / fw, y1 / fh, cw / fw, ch / fh)
+    zoom_factor = round(fw / max(cw, 1), 1)
+    return crop, actual, zoom_factor
+
+
+def _project_box(
+    box: tuple[float, float, float, float],
+    crop: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Project a normalized full-frame box into normalized crop coordinates."""
+    bx, by, bw, bh = box
+    cx, cy, cw, ch = crop
+    return ((bx - cx) / cw, (by - cy) / ch, bw / cw, bh / ch)
+
+
 @dataclass
 class _LiveConfig:
     freq: tuple[float, float]
@@ -137,6 +186,9 @@ class _LiveConfig:
     xray: bool = False
     split_pos: float | None = None
     vitals: bool = False
+    baby_track: bool = False
+    zoom_roi: bool = False
+    zoom_box: tuple[float, float, float, float] | None = None
     active_preset: str | None = None
     region: tuple[int, int, int, int] | None = None
     face_mask: bool = False
@@ -230,6 +282,11 @@ class _CameraSession:
         self._breath_snr: float = 0.0
         self._xray_energy: np.ndarray | None = None
         self._xray_peak: float = 12.0
+        self._baby_history: deque[np.ndarray] = deque(maxlen=_HISTORY_FRAMES)
+        self._baby_detected = False
+        self._breathing_spot_locked = False
+        self._zoom_factor: float = 1.0
+        self._active_crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
 
         # Live spectrogram, waveform, & auto-tuning state.
         self._spec_seq = 0
@@ -301,6 +358,11 @@ class _CameraSession:
                 "xray": c.xray,
                 "split_pos": round(c.split_pos, 3) if c.split_pos is not None else None,
                 "vitals": c.vitals,
+                "baby_track": c.baby_track,
+                "zoom_roi": c.zoom_roi,
+                "zoom_factor": self._zoom_factor,
+                "baby_detected": self._baby_detected,
+                "breathing_spot_locked": self._breathing_spot_locked,
                 "active_preset": c.active_preset,
                 "region": list(c.region) if c.region is not None else None,
                 "face_mask": c.face_mask,
@@ -485,6 +547,35 @@ class _CameraSession:
             new_vitals = bool(patch.get("vitals", c.vitals))
             if "mode" in patch and patch["mode"] != "color" and "vitals" not in patch:
                 new_vitals = False
+            new_baby_track = bool(patch.get("baby_track", c.baby_track))
+            if new_face_mask and "baby_track" not in patch:
+                new_baby_track = False
+            if new_baby_track and "face_mask" not in patch:
+                new_face_mask = False
+            new_zoom_roi = bool(patch.get("zoom_roi", c.zoom_roi))
+            new_zoom_box = c.zoom_box
+            if "region" in patch and new_region is None:
+                new_zoom_box = None
+            elif not new_zoom_roi:
+                new_zoom_box = None
+            elif (
+                new_region is not None
+                and self._frame_size is not None
+                and not new_baby_track
+            ):
+                # Promote drawn ROI into a lossless native-resolution zoom box.
+                fw, fh = self._frame_size
+                acx, acy, acw, ach = self._active_crop
+                rx, ry, rw, rh = new_region
+                new_zoom_box = (
+                    acx + (rx / fw) * acw,
+                    acy + (ry / fh) * ach,
+                    (rw / fw) * acw,
+                    (rh / fh) * ach,
+                )
+                new_region = None
+                region_changed = True
+
             new_xray = bool(patch.get("xray", c.xray))
             new_side = bool(patch.get("side_by_side", c.side_by_side))
             new_split = c.split_pos
@@ -505,6 +596,8 @@ class _CameraSession:
                 new_face_mask != c.face_mask
                 or new_skin_only != c.skin_only
                 or new_vitals != c.vitals
+                or new_baby_track != c.baby_track
+                or new_zoom_box != c.zoom_box
             )
 
             c.mode = new_mode
@@ -523,11 +616,14 @@ class _CameraSession:
             c.xray = new_xray
             c.split_pos = new_split
             c.vitals = new_vitals
+            c.baby_track = new_baby_track
+            c.zoom_roi = new_zoom_roi
+            c.zoom_box = new_zoom_box
             if "active_preset" in patch:
                 c.active_preset = patch["active_preset"]
             elif manual_freq or "mode" in patch:
                 c.active_preset = None
-            c.region = None if new_face_mask else new_region
+            c.region = None if (new_face_mask or new_baby_track) else new_region
             c.face_mask = new_face_mask
             c.skin_only = new_skin_only
             c.face_overlay = new_face_overlay
@@ -540,6 +636,10 @@ class _CameraSession:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
                 self._skin_rgb_series.clear()
+            if not new_baby_track:
+                self._baby_detected = False
+                self._breathing_spot_locked = False
+                self._baby_history.clear()
             if not new_vitals:
                 self._breath_hz = None
                 self._breath_snr = 0.0
@@ -564,6 +664,8 @@ class _CameraSession:
                 "freq": [0.8, 8.0],
                 "amplification": 25.0,
                 "face_mask": False,
+                "baby_track": False,
+                "zoom_roi": False,
                 "vitals": False,
             },
             "vitals": {
@@ -573,6 +675,8 @@ class _CameraSession:
                 "face_mask": True,
                 "skin_only": True,
                 "track_motion": True,
+                "baby_track": False,
+                "zoom_roi": False,
                 "vitals": True,
             },
         }
@@ -608,8 +712,16 @@ class _CameraSession:
             patch["face_mask"] = True
             patch["skin_only"] = True
             patch["track_motion"] = True
+            patch["baby_track"] = False
+            patch["zoom_roi"] = False
+        elif name == "baby-breathing":
+            patch["face_mask"] = False
+            patch["baby_track"] = True
+            patch["zoom_roi"] = True
         else:
             patch["face_mask"] = False
+            patch["baby_track"] = False
+            patch["zoom_roi"] = False
         return self.update_config(patch)
 
     def set_recording(self, enabled: bool) -> dict[str, Any]:
@@ -702,7 +814,9 @@ class _CameraSession:
             {"hz": hz, "bpm": hz * 60, "strength": strength} for hz, strength in found
         ]
 
-    def _update_spectrum(self, now: float) -> None:
+    def _update_spectrum(
+        self, now: float, baby_tracker: BabyTracker | None = None
+    ) -> None:
         if now - self._last_spec_time < _SPECTRUM_INTERVAL:
             return
         data = self._history_luma()
@@ -717,13 +831,40 @@ class _CameraSession:
             auto_lo, auto_hi = self._config.auto_range
             max_bands = self._config.max_bands
             face_on = self._config.face_mask
+            baby_on = self._config.baby_track
+            active_preset = self._config.active_preset
+            camera_src = self._config.camera
             mode = self._config.mode
             motion_artifact = self._motion_artifact
+            baby_frames = list(self._baby_history) if baby_on else []
 
         search_hi = min(auto_hi, nyquist - 0.15)
-        freqs, power, hotspot = hotspot_power_spectrum(
-            small, fps, auto_lo, max(auto_lo + 0.1, search_hi)
+        cancel_global = (
+            _is_network_stream(camera_src)
+            or baby_on
+            or active_preset in ("breathing", "baby-breathing")
         )
+        freqs, power, hotspot = hotspot_power_spectrum(
+            small,
+            fps,
+            auto_lo,
+            max(auto_lo + 0.1, search_hi),
+            cancel_global_flicker=cancel_global,
+        )
+        if (
+            baby_on
+            and baby_tracker is not None
+            and not motion_artifact
+            and len(baby_frames) >= 20
+        ):
+            spot = baby_tracker.update_breathing(
+                baby_frames,
+                fps,
+                f_lo=max(0.2, auto_lo),
+                f_hi=min(1.25, max(auto_lo + 0.1, search_hi)),
+            )
+            with self._lock:
+                self._breathing_spot_locked = spot is not None
         if len(freqs) < 4:
             return
 
@@ -1132,9 +1273,14 @@ class _CameraSession:
         breath_wave_filter: Bandpass | None = None
         wave_filters: list[Bandpass] = []
         face_tracker: FaceTracker | None = None
+        baby_tracker: BabyTracker | None = None
+        locked_baby_zoom: tuple[float, float, float, float] | None = None
         built_version = -1
         built_fps = 0.0
-        timestamps: deque[float] = deque(maxlen=30)
+        nominal_fps = _stream_nominal_fps(self._capture, active_camera)
+        timestamps: deque[float] = deque(
+            maxlen=120 if _is_network_stream(active_camera) else 30
+        )
         warmup = 0
         prev_gray: np.ndarray | None = None
         prev_face_center: tuple[float, float] | None = None
@@ -1155,14 +1301,22 @@ class _CameraSession:
                 if target_cam != active_camera:
                     if self._switch_camera(target_cam):
                         active_camera = target_cam
+                        nominal_fps = _stream_nominal_fps(self._capture, active_camera)
                         warmup = 0
-                        timestamps.clear()
+                        timestamps = deque(
+                            maxlen=120 if _is_network_stream(active_camera) else 30
+                        )
                         mag = None
+                        breath_mag = None
                         prev_gray = None
                         prev_face_center = None
+                        locked_baby_zoom = None
+                        if baby_tracker is not None:
+                            baby_tracker.reset()
                         with self._lock:
                             self._history.clear()
                             self._history_times.clear()
+                            self._baby_history.clear()
                             self._spec_columns.clear()
                             self._wave_samples.clear()
                             self._skin_rgb_series.clear()
@@ -1174,12 +1328,15 @@ class _CameraSession:
                         with self._lock:
                             self._config.camera = active_camera
 
-                ok, frame = self._capture.read()
+                ok, raw_frame = self._capture.read()
                 if not ok:
                     if _is_network_stream(active_camera):
                         recovered = self._reconnect_stream(active_camera)
                         if recovered is not None:
-                            frame = recovered
+                            raw_frame = recovered
+                            nominal_fps = _stream_nominal_fps(
+                                self._capture, active_camera
+                            )
                             timestamps.clear()
                             mag = None
                             breath_mag = None
@@ -1198,9 +1355,88 @@ class _CameraSession:
                         self._stop_event.set()
                         break
 
-                frame = _downscale(frame, max_width)
                 now = time.perf_counter()
+
+                # Baby detection runs on a full-frame preview so it tracks across the whole crib
+                # even while digitally zoomed onto the baby at full native resolution.
+                baby_person: PersonBox | None = None
+                baby_spot: BreathingSpot | None = None
+                if cfg.baby_track:
+                    if baby_tracker is None:
+                        baby_tracker = BabyTracker(detect_every=15)
+                    preview = _downscale(raw_frame, min(max_width, 640))
+                    _, baby_person, baby_spot = baby_tracker.update(preview)
+                    b_gray = cv2.cvtColor(preview, cv2.COLOR_BGR2GRAY).astype(
+                        np.float32
+                    )
+                    while max(b_gray.shape) > 64:
+                        b_gray = cv2.pyrDown(b_gray)
+                    with self._lock:
+                        self._baby_history.append(b_gray)
+                        self._baby_detected = baby_person is not None
+                        self._breathing_spot_locked = baby_spot is not None
+                    if cfg.zoom_roi and cfg.zoom_box is None:
+                        zb = baby_tracker.zoom_box()
+                        if zb is not None:
+                            if locked_baby_zoom is None:
+                                locked_baby_zoom = zb
+                            else:
+                                ox = locked_baby_zoom[0] + 0.5 * locked_baby_zoom[2]
+                                oy = locked_baby_zoom[1] + 0.5 * locked_baby_zoom[3]
+                                nx = zb[0] + 0.5 * zb[2]
+                                ny = zb[1] + 0.5 * zb[3]
+                                # Only re-frame if baby moved significantly so filter stays calm.
+                                if (
+                                    math.hypot(nx - ox, ny - oy) > 0.12
+                                    or abs(zb[2] - locked_baby_zoom[2]) > 0.15
+                                ):
+                                    locked_baby_zoom = zb
+                    else:
+                        locked_baby_zoom = None
+                else:
+                    locked_baby_zoom = None
+                    if baby_tracker is not None:
+                        baby_tracker.reset()
+
+                # Apply lossless native-resolution crop BEFORE downscaling when zooming.
+                zoom_target = (
+                    cfg.zoom_box
+                    if cfg.zoom_box is not None
+                    else (locked_baby_zoom if cfg.zoom_roi else None)
+                )
+                if zoom_target is not None:
+                    cropped, active_crop, zoom_factor = _crop_native_box(
+                        raw_frame, zoom_target
+                    )
+                    frame = _downscale(cropped, max_width)
+                else:
+                    active_crop = (0.0, 0.0, 1.0, 1.0)
+                    zoom_factor = 1.0
+                    frame = _downscale(raw_frame, max_width)
+
                 h, w = frame.shape[:2]
+
+                # Project baby boxes into the active (possibly zoomed) viewport.
+                view_person: PersonBox | None = None
+                view_spot: BreathingSpot | None = None
+                bmask: np.ndarray | None = None
+                if cfg.baby_track and (
+                    baby_person is not None or baby_spot is not None
+                ):
+                    if baby_person is not None:
+                        view_person = PersonBox(
+                            box=_project_box(baby_person.box, active_crop),
+                            score=baby_person.score,
+                        )
+                    if baby_spot is not None:
+                        pbox = _project_box(baby_spot.box, active_crop)
+                        view_spot = BreathingSpot(
+                            box=pbox,
+                            center=(pbox[0] + 0.5 * pbox[2], pbox[1] + 0.5 * pbox[3]),
+                            hz=baby_spot.hz,
+                            snr=baby_spot.snr,
+                        )
+                    bmask = build_baby_mask((h, w), view_person, view_spot)
 
                 # Save a tiny grayscale copy for live spectrogram and frequency honing.
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -1240,6 +1476,7 @@ class _CameraSession:
                     if len(timestamps) >= 5 and timestamps[-1] > timestamps[0]
                     else 0.0
                 )
+                effective_fps = nominal_fps if nominal_fps is not None else measured_fps
 
                 fmask: np.ndarray | None = None
                 face_motion = 0.0
@@ -1311,31 +1548,35 @@ class _CameraSession:
 
                 with self._lock:
                     self._frame_size = (w, h)
+                    self._active_crop = active_crop
+                    self._zoom_factor = zoom_factor
                     self._history.append(gray)
                     self._history_times.append(now)
                     self._motion_artifact = motion_artifact
-                    if measured_fps > 0:
-                        self._fps = measured_fps
+                    if effective_fps > 0:
+                        self._fps = effective_fps
 
-                if warmup > 10 and measured_fps > 0:
-                    self._update_spectrum(now)
+                if warmup > 10 and effective_fps > 0:
+                    self._update_spectrum(now, baby_tracker=baby_tracker)
                     # Re-read version/cfg in case auto-tune honed the frequency band.
                     with self._lock:
                         version = self._config_version
                         cfg = _LiveConfig(**self._config.__dict__)
 
                 out = frame
-                if warmup > 10 and measured_fps > 0:
+                if warmup > 10 and effective_fps > 0:
+                    drift_tol = 0.35 if _is_network_stream(active_camera) else 0.2
                     fps_drifted = (
-                        built_fps > 0
-                        and abs(measured_fps - built_fps) / built_fps > 0.2
+                        nominal_fps is None
+                        and built_fps > 0
+                        and abs(effective_fps - built_fps) / built_fps > drift_tol
                     )
                     if version != built_version or mag is None or fps_drifted:
-                        mag, warning = self._build_magnifier(cfg, measured_fps)
-                        wave_filters = self._build_wave_filters(cfg, measured_fps)
-                        if cfg.vitals and _BREATH_BAND[1] < measured_fps / 2:
+                        mag, warning = self._build_magnifier(cfg, effective_fps)
+                        wave_filters = self._build_wave_filters(cfg, effective_fps)
+                        if cfg.vitals and _BREATH_BAND[1] < effective_fps / 2:
                             breath_mag = Magnifier(
-                                measured_fps,
+                                effective_fps,
                                 _BREATH_BAND,
                                 18.0,
                                 "motion",
@@ -1343,18 +1584,18 @@ class _CameraSession:
                                 noise_floor=0.015 if cfg.denoise else 0.0,
                             )
                             breath_wave_filter = Bandpass(
-                                measured_fps, _BREATH_BAND[0], _BREATH_BAND[1], 1
+                                effective_fps, _BREATH_BAND[0], _BREATH_BAND[1], 1
                             )
                         else:
                             breath_mag = None
                             breath_wave_filter = None
                         built_version = version
-                        built_fps = measured_fps
+                        built_fps = effective_fps
                         with self._lock:
                             self._warning = warning
                     if wave_filters:
                         raw_sig = self._sample_signal(
-                            frame, gray, cfg, fmask, measured_fps
+                            frame, gray, cfg, fmask, effective_fps
                         )
                         vals: list[float] | None = None
                         if cfg.vitals:
@@ -1425,12 +1666,20 @@ class _CameraSession:
                             )
                         elif cfg.face_mask and fmask is not None:
                             out = _blend(frame, out, fmask[..., None])
+                        elif cfg.baby_track and bmask is not None:
+                            out = _blend(frame, out, bmask[..., None])
                         if cfg.xray:
                             out = self._render_xray(frame, out)
                         else:
                             self._xray_energy = None
                         if cfg.face_mask and fmask is not None and cfg.face_overlay:
                             out = draw_face_overlay(out, fmask)
+                        elif (
+                            cfg.baby_track
+                            and cfg.face_overlay
+                            and (view_person is not None or view_spot is not None)
+                        ):
+                            out = draw_baby_overlay(out, view_person, view_spot)
                         if cfg.split_pos is not None and not cfg.side_by_side:
                             sx = max(1, min(w - 1, round(w * cfg.split_pos)))
                             out = np.hstack([frame[:, :sx], out[:, sx:]])
@@ -1442,8 +1691,8 @@ class _CameraSession:
                 self._publish(out)
                 with self._lock:
                     self._frames_shown += 1
-                if warmup > 10 and measured_fps > 0:
-                    self._record_frame(out, measured_fps)
+                if warmup > 10 and effective_fps > 0:
+                    self._record_frame(out, effective_fps)
         finally:
             if self._recorder is not None:
                 with suppress(OSError):
@@ -1699,6 +1948,8 @@ def magnify_camera(
         face_mask=preset in ("pulse", "vitals"),
         track_motion=preset in ("pulse", "vitals"),
         vitals=preset == "vitals",
+        baby_track=preset == "baby-breathing",
+        zoom_roi=preset == "baby-breathing",
         camera=resolved_camera,
         max_width=max_width,
     )

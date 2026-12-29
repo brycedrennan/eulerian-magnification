@@ -64,7 +64,7 @@ dev = [
 packages = ["eulerian_magnification"]
 
 [tool.setuptools.package-data]
-eulerian_magnification = ["models/*.onnx", "models/LICENSE.txt"]
+eulerian_magnification = ["models/*.onnx", "models/*.txt"]
 
 [tool.setuptools_scm]
 
