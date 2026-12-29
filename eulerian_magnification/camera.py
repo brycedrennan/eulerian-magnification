@@ -30,12 +30,18 @@ from eulerian_magnification.api import (
     _blend,
     _detect_peaks,
     _peak_freq,
-    _power_spectrum,
     _validate_region,
 )
 from eulerian_magnification.face import FaceTracker, draw_face_overlay
 from eulerian_magnification.filters import Bandpass, merge_bands
 from eulerian_magnification.io import _writer
+from eulerian_magnification.signal import (
+    cancel_background_exposure,
+    harmonic_rank_peaks,
+    hotspot_power_spectrum,
+    pos_pulse_signal,
+    spatial_motion_score,
+)
 
 _MAX_WIDTH = 640  # keeps up with a 30 fps camera on a laptop
 _JPEG_QUALITY = 82
@@ -149,7 +155,13 @@ class _CameraSession:
         self._history_times: deque[float] = deque(maxlen=_HISTORY_FRAMES)
         self._faces_detected = 0
         self._latest_face_mask_small: np.ndarray | None = None
-        self._skin_series: deque[tuple[float, float]] = deque(maxlen=_HISTORY_FRAMES)
+        # (timestamp, r_mean, g_mean, b_mean, bg_luma) inside tracked face skin.
+        self._skin_rgb_series: deque[tuple[float, float, float, float, float]] = deque(
+            maxlen=_HISTORY_FRAMES
+        )
+        self._hotspot_map: np.ndarray | None = None
+        self._motion_artifact = False
+        self._motion_hold_until = -1e9
 
         # Live spectrogram, waveform, & auto-tuning state.
         self._spec_seq = 0
@@ -158,7 +170,7 @@ class _CameraSession:
         )
         self._spec_range: tuple[float, float] = (0.15, 8.0)
         self._wave_seq = 0
-        self._wave_samples: deque[tuple[int, float, list[float]]] = deque(
+        self._wave_samples: deque[tuple[int, float, list[float], bool]] = deque(
             maxlen=_WAVEFORM_SAMPLES
         )
         self._peaks: list[dict[str, float]] = []
@@ -232,6 +244,7 @@ class _CameraSession:
                 else None,
                 "locked_peaks": [round(hz, 3) for hz in self._locked_peaks],
                 "snr": round(self._snr, 1),
+                "motion_artifact": self._motion_artifact,
                 "peaks": list(self._peaks),
                 "camera": c.camera,
                 "cameras": self._cameras,
@@ -252,8 +265,8 @@ class _CameraSession:
         with self._lock:
             cols = [col for seq, col in self._spec_columns if seq > since]
             wave = [
-                {"t": round(t, 3), "v": vals}
-                for seq, t, vals in self._wave_samples
+                {"t": round(t, 3), "v": vals, **({"m": 1} if motion else {})}
+                for seq, t, vals, motion in self._wave_samples
                 if seq > wave_since
             ]
             active = self._config.active_bands()
@@ -414,7 +427,7 @@ class _CameraSession:
             if not new_face_mask:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
-                self._skin_series.clear()
+                self._skin_rgb_series.clear()
             if not new_auto or region_changed or face_changed:
                 self._locked_hz = None
                 self._locked_peaks = []
@@ -423,7 +436,8 @@ class _CameraSession:
             if region_changed or face_changed:
                 self._spec_columns.clear()
                 self._wave_samples.clear()
-                self._skin_series.clear()
+                self._skin_rgb_series.clear()
+                self._hotspot_map = None
             self._error = None
             self._config_version += 1
         return self.state()
@@ -478,14 +492,20 @@ class _CameraSession:
             face_on = self._config.face_mask
             mode = self._config.mode
             face_mask_small = self._latest_face_mask_small
-            skin_series = list(self._skin_series)
-        # In face+color mode, use the tracked per-frame mean skin green channel (motion-invariant rPPG).
+            skin_series = list(self._skin_rgb_series)
+        # In face+color mode, cancel background exposure drift and extract a specular-invariant POS pulse trace.
         if face_on and mode == "color" and len(skin_series) >= 15:
             elapsed_s = skin_series[-1][0] - skin_series[0][0]
             if elapsed_s > 0:
                 fps_s = (len(skin_series) - 1) / elapsed_s
+                arr = np.asarray(skin_series, dtype=np.float32)
+                rgb = arr[:, 1:4]
+                bg = arr[:, 4]
+                if float(bg.mean()) > 1.0:
+                    rgb = cancel_background_exposure(rgb, bg)
+                pulse = pos_pulse_signal(rgb, fps_s)
                 return [
-                    np.array([[val]], dtype=np.float32) for _, val in skin_series
+                    np.array([[float(val)]], dtype=np.float32) for val in pulse
                 ], fps_s
         if len(frames) < 10 or len(times) < 2:
             return None
@@ -543,15 +563,22 @@ class _CameraSession:
             return
         self._last_spec_time = now
         small, fps = data
-        freqs, power = _power_spectrum(small, fps)
-        if len(freqs) < 4:
-            return
         nyquist = fps / 2
         with self._lock:
             active_max = max(hi for _, hi in self._config.active_bands())
             auto_tune = self._config.auto_tune
             auto_lo, auto_hi = self._config.auto_range
             max_bands = self._config.max_bands
+            face_on = self._config.face_mask
+            mode = self._config.mode
+            motion_artifact = self._motion_artifact
+
+        search_hi = min(auto_hi, nyquist - 0.15)
+        freqs, power, hotspot = hotspot_power_spectrum(
+            small, fps, auto_lo, max(auto_lo + 0.1, search_hi)
+        )
+        if len(freqs) < 4:
+            return
 
         f_lo = 0.15
         f_hi = min(nyquist, max(8.0, active_max + 1.0))
@@ -584,20 +611,23 @@ class _CameraSession:
             for _, hz, pwr in peaks_raw[:5]
         ]
 
-        # All peaks inside the auto-honing search range, strongest first.
-        in_range = [
-            (hz, pwr)
-            for _, hz, pwr in peaks_raw
-            if auto_lo <= hz <= min(auto_hi, nyquist - 0.15)
-        ]
+        # Harmonic-aware ranking locks fundamentals instead of double-frequency 2nd harmonics.
+        in_range = harmonic_rank_peaks(
+            freqs,
+            power,
+            auto_lo,
+            search_hi,
+            noise_med,
+            suppress_harmonics=face_on and mode == "color",
+        )
         denom = max(noise_med, 1e-12)
         snr = (in_range[0][1] / denom) if in_range else 0.0
 
         # Pick up to `max_bands` distinct strong peaks (skip peaks already covered by another).
         strong_peaks: list[float] = []
-        for hz, pwr in in_range:
+        for hz, pwr, _score in in_range:
             if pwr / denom < _AUTO_SNR_MIN:
-                break
+                continue
             if any(abs(hz - p) < max(0.2, p * 0.25) for p in strong_peaks):
                 continue
             strong_peaks.append(hz)
@@ -611,8 +641,10 @@ class _CameraSession:
             self._spec_columns.append((self._spec_seq, column))
             self._peaks = top_peaks
             self._snr = snr
+            self._hotspot_map = hotspot
 
-            if not auto_tune or not in_range:
+            # Freeze frequency re-locking during large scene/head motion spikes.
+            if not auto_tune or not in_range or motion_artifact:
                 return
             if strong_peaks:
                 self._weak_ticks = 0
@@ -789,6 +821,7 @@ class _CameraSession:
         gray: np.ndarray,
         cfg: _LiveConfig,
         fmask: np.ndarray | None,
+        fps: float,
     ) -> float | None:
         """Extract one 1-D raw signal sample for the live time-series waveform."""
         if cfg.face_mask and fmask is not None:
@@ -796,7 +829,16 @@ class _CameraSession:
             if not sel.any():
                 return None
             if cfg.mode == "color":
-                # Inverted green channel: hemoglobin absorption makes systolic pulse peaks point up.
+                with self._lock:
+                    recent = list(self._skin_rgb_series)[-max(12, round(1.8 * fps)) :]
+                if len(recent) >= 12:
+                    arr = np.asarray(recent, dtype=np.float32)
+                    rgb = arr[:, 1:4]
+                    bg = arr[:, 4]
+                    if float(bg.mean()) > 1.0:
+                        rgb = cancel_background_exposure(rgb, bg)
+                    pos = pos_pulse_signal(rgb, fps)
+                    return float(pos[-1]) * 100.0
                 return float(-frame[..., 1][sel].mean())
             ys, xs = np.nonzero(sel)
             vals = frame[..., 1][sel].astype(np.float32)
@@ -818,6 +860,13 @@ class _CameraSession:
         if cfg.mode == "color":
             return float(-patch_bgr[..., 1].mean())
         g = patch_gray.astype(np.float32)
+        with self._lock:
+            hotspot = self._hotspot_map
+        if hotspot is not None:
+            hw = cv2.resize(
+                hotspot, (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR
+            )
+            g = g * hw
         total = float(g.sum())
         if total <= 0:
             return 0.0
@@ -833,6 +882,8 @@ class _CameraSession:
         built_fps = 0.0
         timestamps: deque[float] = deque(maxlen=30)
         warmup = 0
+        prev_gray: np.ndarray | None = None
+        prev_face_center: tuple[float, float] | None = None
         start_time = time.perf_counter()
         try:
             while not self._stop_event.is_set():
@@ -853,12 +904,15 @@ class _CameraSession:
                         warmup = 0
                         timestamps.clear()
                         mag = None
+                        prev_gray = None
+                        prev_face_center = None
                         with self._lock:
                             self._history.clear()
                             self._history_times.clear()
                             self._spec_columns.clear()
                             self._wave_samples.clear()
-                            self._skin_series.clear()
+                            self._skin_rgb_series.clear()
+                            self._hotspot_map = None
                             self._locked_hz = None
                             self._locked_peaks = []
                             self._dark_hint = None
@@ -911,12 +965,29 @@ class _CameraSession:
                 )
 
                 fmask: np.ndarray | None = None
+                face_motion = 0.0
                 if cfg.face_mask:
                     if face_tracker is None:
                         face_tracker = FaceTracker(detect_every=3)
                     fmask, detected_faces = face_tracker.update(
                         frame, skin=cfg.skin_only
                     )
+                    if detected_faces:
+                        c0 = detected_faces[0].center
+                        if prev_face_center is not None:
+                            size = max(
+                                detected_faces[0].box[2], detected_faces[0].box[3], 1.0
+                            )
+                            face_motion = (
+                                math.hypot(
+                                    c0[0] - prev_face_center[0],
+                                    c0[1] - prev_face_center[1],
+                                )
+                                / size
+                            )
+                        prev_face_center = c0
+                    else:
+                        prev_face_center = None
                     small_fmask = (
                         cv2.resize(
                             fmask,
@@ -926,23 +997,46 @@ class _CameraSession:
                         if detected_faces
                         else None
                     )
-                    skin_green: float | None = None
+                    skin_sample: tuple[float, float, float, float, float] | None = None
                     if detected_faces:
                         weights = fmask > 0.35
                         if weights.any():
-                            skin_green = float(frame[..., 1][weights].mean())
+                            bgr_mean = frame[weights].mean(axis=0)
+                            bg_sel = fmask < 0.05
+                            bg_luma = (
+                                float(frame[bg_sel].mean()) if bg_sel.any() else 0.0
+                            )
+                            skin_sample = (
+                                now,
+                                float(bgr_mean[2]),
+                                float(bgr_mean[1]),
+                                float(bgr_mean[0]),
+                                bg_luma,
+                            )
                     with self._lock:
                         self._faces_detected = len(detected_faces)
                         self._latest_face_mask_small = small_fmask
-                        if skin_green is not None:
-                            self._skin_series.append((now, skin_green))
+                        if skin_sample is not None:
+                            self._skin_rgb_series.append(skin_sample)
                 elif face_tracker is not None:
                     face_tracker.reset()
+                    prev_face_center = None
+
+                scene_motion = (
+                    spatial_motion_score(prev_gray, gray)
+                    if prev_gray is not None
+                    else 0.0
+                )
+                prev_gray = gray
+                if scene_motion > 0.035 or face_motion > 0.025:
+                    self._motion_hold_until = now + 0.6
+                motion_artifact = now < self._motion_hold_until
 
                 with self._lock:
                     self._frame_size = (w, h)
                     self._history.append(gray)
                     self._history_times.append(now)
+                    self._motion_artifact = motion_artifact
                     if measured_fps > 0:
                         self._fps = measured_fps
 
@@ -967,14 +1061,21 @@ class _CameraSession:
                         with self._lock:
                             self._warning = warning
                     if wave_filters:
-                        raw_sig = self._sample_signal(frame, gray, cfg, fmask)
+                        raw_sig = self._sample_signal(
+                            frame, gray, cfg, fmask, measured_fps
+                        )
                         if raw_sig is not None:
                             sample = np.array([raw_sig], dtype=np.float32)
                             vals = [round(float(f(sample)[0]), 4) for f in wave_filters]
                             with self._lock:
                                 self._wave_seq += 1
                                 self._wave_samples.append(
-                                    (self._wave_seq, now - start_time, vals)
+                                    (
+                                        self._wave_seq,
+                                        now - start_time,
+                                        vals,
+                                        motion_artifact,
+                                    )
                                 )
                     if mag is not None:
                         feed = (
