@@ -9,7 +9,11 @@ description = "See the invisible: magnify tiny movements and color changes in vi
 readme = "README.md"
 authors = [{ name = "Bryce Drennan", email = "eulerian-magnify@brycedrennan.com" }]
 license = "MIT"
-license-files = ["LICENSE.txt"]
+license-files = [
+    "LICENSE.txt",
+    "eulerian_magnification/models/LICENSE.txt",
+    "eulerian_magnification/models/NANODET_LICENSE.txt",
+]
 keywords = [
     "eulerian video magnification",
     "motion magnification",
@@ -40,7 +44,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-opencv = ["opencv-python-headless"]
+opencv = ["opencv-python-headless>=4.8"]
 
 [project.scripts]
 eulerian-magnify = "eulerian_magnification.cli:app"
@@ -64,7 +68,7 @@ dev = [
 packages = ["eulerian_magnification"]
 
 [tool.setuptools.package-data]
-eulerian_magnification = ["models/*.onnx", "models/*.txt"]
+eulerian_magnification = ["camera_ui.html", "models/*.onnx", "models/*.txt"]
 
 [tool.setuptools_scm]
 

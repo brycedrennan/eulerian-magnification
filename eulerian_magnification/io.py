@@ -148,7 +148,8 @@ def _frame_rate(path: str, *, fallback_fps: float | None = None) -> tuple[float,
     steps = steps[steps > 0]
     if len(steps):
         typical = np.median(steps)
-        rate = 1 / steps[(steps > typical / 2) & (steps < typical * 1.5)].mean()
+        inliers = steps[(steps > typical / 2) & (steps < typical * 1.5)]
+        rate = 1 / (inliers.mean() if len(inliers) else typical)
         # Files report their average rate, which is low if frames were skipped, or nonsense
         # (0, NaN, 1000 in some webm files). A real one can still beat a slow first 100 frames.
         if not 0.95 * rate < fps < 4 * rate:

@@ -56,7 +56,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "numpy" },
-    { name = "opencv-python-headless", marker = "extra == 'opencv'" },
+    { name = "opencv-python-headless", marker = "extra == 'opencv'", specifier = ">=4.8" },
     { name = "scipy" },
     { name = "typer", specifier = ">=0.29.3" },
 ]

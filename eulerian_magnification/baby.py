@@ -11,6 +11,7 @@ import scipy.fft
 from scipy.signal import detrend
 
 from eulerian_magnification.api import _peak_freq
+from eulerian_magnification.signal import noise_floor_median
 
 _NANODET_PATH = (
     Path(__file__).parent / "models" / "object_detection_nanodet_2022nov.onnx"
@@ -252,9 +253,7 @@ def find_breathing_spot(
     blob_mask = labels == best_lbl
     # Measure exact breathing frequency & SNR directly on the winning blob.
     blob_spec = excess[:, blob_mask].mean(axis=1)
-    usable = blob_spec[2:]
-    pos = usable[usable > 0]
-    noise_med = float(np.median(pos)) if len(pos) else 1.0
+    noise_med = noise_floor_median(blob_spec)
     band_slice = blob_spec[band_indices]
     local_idx = int(np.argmax(band_slice))
     peak_bin = int(band_indices[local_idx])
@@ -264,19 +263,14 @@ def find_breathing_spot(
 
     df = float(freqs[1] - freqs[0])
     hz = _peak_freq(blob_spec, peak_bin, df)
-    float(stats[best_lbl, cv2.CC_STAT_LEFT]) / w
-    float(stats[best_lbl, cv2.CC_STAT_TOP]) / h
     bw = max(0.08, float(stats[best_lbl, cv2.CC_STAT_WIDTH]) / w)
     bh = max(0.08, float(stats[best_lbl, cv2.CC_STAT_HEIGHT]) / h)
     cx = float(centroids[best_lbl][0]) / w
     cy = float(centroids[best_lbl][1]) / h
+    bx = max(0.0, cx - 0.5 * bw)
+    by = max(0.0, cy - 0.5 * bh)
     return BreathingSpot(
-        box=(
-            max(0.0, cx - 0.5 * bw),
-            max(0.0, cy - 0.5 * bh),
-            min(1.0, bw),
-            min(1.0, bh),
-        ),
+        box=(bx, by, min(1.0 - bx, bw), min(1.0 - by, bh)),
         center=(cx, cy),
         hz=hz,
         snr=snr,
@@ -319,9 +313,10 @@ def draw_baby_overlay(
     h, w = out.shape[:2]
     if person is not None:
         x, y, bw, bh = person.box
-        p1 = (max(0, round(x * w)), max(0, round(y * h)))
-        p2 = (min(w - 1, round((x + bw) * w)), min(h - 1, round((y + bh) * h)))
-        cv2.rectangle(out, p1, p2, (248, 189, 56), 1, lineType=cv2.LINE_AA)
+        if x + bw > 0.0 and y + bh > 0.0 and x < 1.0 and y < 1.0:
+            p1 = (max(0, round(x * w)), max(0, round(y * h)))
+            p2 = (min(w - 1, round((x + bw) * w)), min(h - 1, round((y + bh) * h)))
+            cv2.rectangle(out, p1, p2, (248, 189, 56), 1, lineType=cv2.LINE_AA)
     if spot is not None:
         bx, by, bw, bh = spot.box
         cx = round((bx + 0.5 * bw) * w)

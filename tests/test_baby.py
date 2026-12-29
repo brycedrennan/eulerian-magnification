@@ -92,6 +92,12 @@ def test_baby_tracker_hybrid_person_plus_breathing_and_overlay(monkeypatch):
     assert mask_spot[90, 224] > 0.7
     assert mask_spot[10, 10] == 0.0
 
+    # Off-crop projected person boxes must not paint a stray 1px border line.
+    off_crop = draw_baby_overlay(
+        frame, PersonBox(box=(1.2, 0.1, 0.2, 0.3), score=0.9), None
+    )
+    np.testing.assert_array_equal(off_crop, frame)
+
     tracker.reset()
     assert tracker.person is None
     assert tracker.spot is None

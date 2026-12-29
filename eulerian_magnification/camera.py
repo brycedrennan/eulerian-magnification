@@ -1,6 +1,5 @@
 import ctypes
 import ctypes.util
-import json
 import math
 import os
 import sys
@@ -10,19 +9,20 @@ import webbrowser
 from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
 from scipy.signal import find_peaks
 
-from eulerian_magnification._camera_ui import HTML
+from eulerian_magnification._camera_server import (
+    _is_local_origin,  # noqa: F401
+    _make_handler,
+)
 from eulerian_magnification.api import (
     PRESETS,
     Magnifier,
@@ -47,6 +47,7 @@ from eulerian_magnification.signal import (
     cancel_background_exposure,
     harmonic_rank_peaks,
     hotspot_power_spectrum,
+    noise_floor_median,
     pos_pulse_signal,
     spatial_motion_score,
 )
@@ -61,16 +62,60 @@ _SPECTRUM_INTERVAL = 0.33
 _WAVEFORM_SAMPLES = 300
 _AUTO_SNR_MIN = 3.5
 
-_PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
-    "pulse": (0.65, 3.0),
-    "breathing": (0.15, 0.8),
-    "baby-breathing": (0.25, 1.15),
-    "vibration": (0.5, 10.0),
-    "vitals": (0.65, 2.8),
+_LIVE_PRESETS: dict[str, dict[str, Any]] = {
+    "pulse": {
+        **PRESETS["pulse"],
+        "auto_range": (0.65, 3.0),
+        "face_mask": True,
+        "skin_only": True,
+        "track_motion": True,
+        "baby_track": False,
+        "zoom_roi": False,
+        "vitals": False,
+    },
+    "breathing": {
+        **PRESETS["breathing"],
+        "auto_range": (0.15, 0.8),
+        "face_mask": False,
+        "baby_track": False,
+        "zoom_roi": False,
+        "vitals": False,
+    },
+    "baby-breathing": {
+        **PRESETS["baby-breathing"],
+        "auto_range": (0.25, 1.15),
+        "face_mask": False,
+        "baby_track": True,
+        "zoom_roi": True,
+        "vitals": False,
+    },
+    "vibration": {
+        "mode": "motion",
+        "freq": (0.8, 8.0),
+        "amplification": 25.0,
+        "auto_range": (0.5, 10.0),
+        "face_mask": False,
+        "baby_track": False,
+        "zoom_roi": False,
+        "vitals": False,
+    },
+    "vitals": {
+        "mode": "color",
+        "freq": (0.8, 2.2),
+        "amplification": 50.0,
+        "auto_range": (0.65, 2.8),
+        "face_mask": True,
+        "skin_only": True,
+        "track_motion": True,
+        "baby_track": False,
+        "zoom_roi": False,
+        "vitals": True,
+    },
 }
 
 _BREATH_BAND: tuple[float, float] = (0.14, 0.58)
 _RECONNECT_DELAYS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.0)
+_CAPTURE_ENV_LOCK = threading.Lock()
 
 CameraSource = int | str
 
@@ -141,14 +186,18 @@ def _open_capture(source: CameraSource) -> cv2.VideoCapture:
     is_rtsp = isinstance(source, str) and source.lower().startswith(
         ("rtsp://", "rtsps://")
     )
-    prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
-    if is_rtsp and prev_opts is None:
-        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
-    try:
+    if is_rtsp:
+        with _CAPTURE_ENV_LOCK:
+            prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+            if prev_opts is None:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+            try:
+                cap = cv2.VideoCapture(source)
+            finally:
+                if prev_opts is None:
+                    os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+    else:
         cap = cv2.VideoCapture(source)
-    finally:
-        if is_rtsp and prev_opts is None:
-            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
     if isinstance(source, str) and cap.isOpened():
         with suppress(cv2.error, AttributeError):
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -197,6 +246,47 @@ def _project_box(
     bx, by, bw, bh = box
     cx, cy, cw, ch = crop
     return ((bx - cx) / cw, (by - cy) / ch, bw / cw, bh / ch)
+
+
+def _crop_region_in_gray(
+    gray: np.ndarray,
+    region: tuple[int, int, int, int],
+    frame_size: tuple[int, int],
+) -> np.ndarray:
+    """Project a full-frame `(x, y, w, h)` region into a downscaled grayscale frame."""
+    fw, fh = frame_size
+    gh, gw = gray.shape
+    x1 = max(0, min(gw - 1, round(region[0] * gw / fw)))
+    y1 = max(0, min(gh - 1, round(region[1] * gh / fh)))
+    x2 = max(x1 + 1, min(gw, round((region[0] + region[2]) * gw / fw)))
+    y2 = max(y1 + 1, min(gh, round((region[1] + region[3]) * gh / fh)))
+    return gray[y1:y2, x1:x2]
+
+
+@dataclass
+class _PipelineState:
+    """Per-thread live processing state owned exclusively by `_CameraSession._run`."""
+
+    active_camera: CameraSource | None
+    active_camera_label: str | None
+    active_camera_id: str | None
+    nominal_fps: float | None
+    timestamps: deque[float]
+    mag: Magnifier | None = None
+    breath_mag: Magnifier | None = None
+    breath_wave_filter: Bandpass | None = None
+    wave_filters: list[Bandpass] = field(default_factory=list)
+    face_tracker: FaceTracker | None = None
+    baby_tracker: BabyTracker | None = None
+    locked_baby_zoom: tuple[float, float, float, float] | None = None
+    prev_crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+    prev_frame_shape: tuple[int, int] | None = None
+    built_version: int = -1
+    built_fps: float = 0.0
+    warmup: int = 0
+    was_paused: bool = False
+    prev_gray: np.ndarray | None = None
+    prev_face_center: tuple[float, float] | None = None
 
 
 @dataclass
@@ -745,30 +835,18 @@ class _CameraSession:
         return self.state()
 
     def apply_preset(self, name: str) -> dict[str, Any]:
-        extra: dict[str, dict[str, Any]] = {
-            "vibration": {
-                "mode": "motion",
-                "freq": [0.8, 8.0],
-                "amplification": 25.0,
+        spec: dict[str, Any] | None = _LIVE_PRESETS.get(name)
+        if spec is None:
+            if name not in PRESETS:
+                raise ValueError(f"unknown preset {name!r}")
+            spec = {
+                **PRESETS[name],
+                "auto_range": (0.15, 6.0),
                 "face_mask": False,
                 "baby_track": False,
                 "zoom_roi": False,
                 "vitals": False,
-            },
-            "vitals": {
-                "mode": "color",
-                "freq": [0.8, 2.2],
-                "amplification": 50.0,
-                "face_mask": True,
-                "skin_only": True,
-                "track_motion": True,
-                "baby_track": False,
-                "zoom_roi": False,
-                "vitals": True,
-            },
-        }
-        if name not in PRESETS and name not in extra:
-            raise ValueError(f"unknown preset {name!r}")
+            }
         with self._lock:
             keep_auto = self._config.auto_tune
             self._locked_hz = None
@@ -777,38 +855,13 @@ class _CameraSession:
             self._candidate_hits = 0
             self._breath_hz = None
             self._breath_snr = 0.0
-        if name in extra:
-            patch: dict[str, Any] = {
-                **extra[name],
-                "auto_tune": keep_auto,
-                "auto_range": list(_PRESET_SEARCH_RANGES[name]),
-                "active_preset": name,
-            }
-            return self.update_config(patch)
-        cfg = PRESETS[name]
-        patch = {
-            "mode": cfg["mode"],
-            "freq": list(cfg["freq"]),
-            "amplification": cfg["amplification"],
+        patch: dict[str, Any] = {
+            **spec,
+            "freq": list(spec["freq"]),
+            "auto_range": list(spec["auto_range"]),
             "auto_tune": keep_auto,
-            "auto_range": list(_PRESET_SEARCH_RANGES.get(name, (0.15, 6.0))),
-            "vitals": False,
             "active_preset": name,
         }
-        if name == "pulse":
-            patch["face_mask"] = True
-            patch["skin_only"] = True
-            patch["track_motion"] = True
-            patch["baby_track"] = False
-            patch["zoom_roi"] = False
-        elif name == "baby-breathing":
-            patch["face_mask"] = False
-            patch["baby_track"] = True
-            patch["zoom_roi"] = True
-        else:
-            patch["face_mask"] = False
-            patch["baby_track"] = False
-            patch["zoom_roi"] = False
         return self.update_config(patch)
 
     def discover_reolink(
@@ -913,13 +966,7 @@ class _CameraSession:
                     luma = gray.astype(np.float32)
             else:
                 if region is not None and frame_size is not None:
-                    fw, fh = frame_size
-                    gh, gw = gray.shape
-                    x1 = max(0, min(gw - 1, round(region[0] * gw / fw)))
-                    y1 = max(0, min(gh - 1, round(region[1] * gh / fh)))
-                    x2 = max(x1 + 1, min(gw, round((region[0] + region[2]) * gw / fw)))
-                    y2 = max(y1 + 1, min(gh, round((region[1] + region[3]) * gh / fh)))
-                    patch = gray[y1:y2, x1:x2]
+                    patch = _crop_region_in_gray(gray, region, frame_size)
                 luma = patch.astype(np.float32)
             while max(luma.shape) > 64:
                 luma = cv2.pyrDown(luma)
@@ -998,10 +1045,7 @@ class _CameraSession:
         if f_hi <= f_lo:
             return
 
-        # Median noise floor across usable bins (skipping DC and bin 1 drift).
-        usable = power[2:]
-        pos = usable[usable > 0]
-        noise_med = float(np.median(pos)) if len(pos) else 1.0
+        noise_med = noise_floor_median(power)
 
         grid = np.linspace(f_lo, f_hi, _SPECTRUM_BINS)
         binned = np.interp(grid, freqs, power)
@@ -1168,9 +1212,7 @@ class _CameraSession:
         freqs, power, _ = hotspot_power_spectrum(small, fps, *_BREATH_BAND)
         if len(freqs) < 4:
             return
-        usable = power[2:]
-        pos = usable[usable > 0]
-        noise_med = float(np.median(pos)) if len(pos) else 1.0
+        noise_med = noise_floor_median(power)
         ranked = harmonic_rank_peaks(
             freqs, power, _BREATH_BAND[0], _BREATH_BAND[1], noise_med
         )
@@ -1397,12 +1439,7 @@ class _CameraSession:
             x, y, w, h = cfg.region
             patch_bgr = frame[y : y + h, x : x + w]
             fh, fw = frame.shape[:2]
-            gh, gw = gray.shape
-            gx1 = max(0, min(gw - 1, round(x * gw / fw)))
-            gy1 = max(0, min(gh - 1, round(y * gh / fh)))
-            gx2 = max(gx1 + 1, min(gw, round((x + w) * gw / fw)))
-            gy2 = max(gy1 + 1, min(gh, round((y + h) * gh / fh)))
-            patch_gray = gray[gy1:gy2, gx1:gx2]
+            patch_gray = _crop_region_in_gray(gray, cfg.region, (fw, fh))
         if cfg.mode == "color":
             if patch_bgr.size == 0:
                 return None
@@ -1424,33 +1461,299 @@ class _CameraSession:
         yy, xx = np.mgrid[: g.shape[0], : g.shape[1]]
         return float(((xx + yy) * g).sum() / total)
 
+    def _reset_pipeline(
+        self,
+        pipe: _PipelineState,
+        *,
+        clear_baby: bool = False,
+        clear_spectrum: bool = False,
+        clear_timestamps: bool = False,
+        reset_face_tracker: bool = False,
+        reset_baby_tracker: bool = False,
+        reset_geometry: bool = False,
+    ) -> None:
+        """Reset temporal filter state and rolling histories in one consistent place."""
+        pipe.built_version = -1
+        pipe.mag = None
+        pipe.breath_mag = None
+        pipe.prev_gray = None
+        pipe.prev_face_center = None
+        if clear_timestamps:
+            pipe.timestamps.clear()
+        if reset_geometry:
+            pipe.prev_crop = (0.0, 0.0, 1.0, 1.0)
+            pipe.prev_frame_shape = None
+            pipe.locked_baby_zoom = None
+        if reset_face_tracker and pipe.face_tracker is not None:
+            pipe.face_tracker.reset()
+        if reset_baby_tracker and pipe.baby_tracker is not None:
+            pipe.baby_tracker.reset()
+        with self._lock:
+            self._history.clear()
+            self._history_times.clear()
+            self._skin_rgb_series.clear()
+            self._hotspot_map = None
+            if clear_baby:
+                self._baby_history.clear()
+            if clear_spectrum:
+                self._spec_columns.clear()
+                self._wave_samples.clear()
+                self._locked_hz = None
+                self._locked_peaks = []
+
+    def _step_baby(
+        self,
+        raw_frame: np.ndarray,
+        cfg: _LiveConfig,
+        max_width: int,
+        pipe: _PipelineState,
+    ) -> tuple[PersonBox | None, BreathingSpot | None]:
+        """Run full-frame baby tracking and update the locked lossless digital zoom box."""
+        if not cfg.baby_track:
+            pipe.locked_baby_zoom = None
+            if pipe.baby_tracker is not None:
+                pipe.baby_tracker.reset()
+            return None, None
+        if pipe.baby_tracker is None:
+            pipe.baby_tracker = BabyTracker(detect_every=15)
+        preview = _downscale(raw_frame, min(max_width, 640))
+        _, baby_person, baby_spot = pipe.baby_tracker.update(preview)
+        b_gray = cv2.cvtColor(preview, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        while max(b_gray.shape) > 64:
+            b_gray = cv2.pyrDown(b_gray)
+        with self._lock:
+            if self._baby_history and self._baby_history[-1].shape != b_gray.shape:
+                self._baby_history.clear()
+            self._baby_history.append(b_gray)
+            self._baby_detected = baby_person is not None
+            self._breathing_spot_locked = baby_spot is not None
+        if cfg.zoom_roi and cfg.zoom_box is None:
+            zb = pipe.baby_tracker.zoom_box()
+            if zb is not None:
+                if pipe.locked_baby_zoom is None:
+                    pipe.locked_baby_zoom = zb
+                else:
+                    ox = pipe.locked_baby_zoom[0] + 0.5 * pipe.locked_baby_zoom[2]
+                    oy = pipe.locked_baby_zoom[1] + 0.5 * pipe.locked_baby_zoom[3]
+                    nx = zb[0] + 0.5 * zb[2]
+                    ny = zb[1] + 0.5 * zb[3]
+                    # Only re-frame if baby moved significantly so filter stays calm.
+                    if (
+                        math.hypot(nx - ox, ny - oy) > 0.12
+                        or abs(zb[2] - pipe.locked_baby_zoom[2]) > 0.15
+                    ):
+                        pipe.locked_baby_zoom = zb
+        else:
+            pipe.locked_baby_zoom = None
+        return baby_person, baby_spot
+
+    def _step_face(
+        self,
+        frame: np.ndarray,
+        gray: np.ndarray,
+        cfg: _LiveConfig,
+        now: float,
+        pipe: _PipelineState,
+    ) -> tuple[np.ndarray | None, float]:
+        """Track face skin mask, sample RGB + background luma, and return face motion."""
+        if not cfg.face_mask:
+            if pipe.face_tracker is not None:
+                pipe.face_tracker.reset()
+                pipe.prev_face_center = None
+            return None, 0.0
+        if pipe.face_tracker is None:
+            pipe.face_tracker = FaceTracker(detect_every=3)
+        fmask, detected_faces = pipe.face_tracker.update(frame, skin=cfg.skin_only)
+        face_motion = 0.0
+        if detected_faces:
+            c0 = detected_faces[0].center
+            if pipe.prev_face_center is not None:
+                size = max(detected_faces[0].box[2], detected_faces[0].box[3], 1.0)
+                face_motion = (
+                    math.hypot(
+                        c0[0] - pipe.prev_face_center[0],
+                        c0[1] - pipe.prev_face_center[1],
+                    )
+                    / size
+                )
+            pipe.prev_face_center = c0
+        else:
+            pipe.prev_face_center = None
+        small_fmask = (
+            cv2.resize(
+                fmask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_AREA
+            )
+            if detected_faces
+            else None
+        )
+        skin_sample: tuple[float, float, float, float, float] | None = None
+        if detected_faces:
+            weights = fmask > 0.35
+            if weights.any():
+                bgr_mean = frame[weights].mean(axis=0)
+                bg_sel = fmask < 0.05
+                bg_luma = float(frame[bg_sel].mean()) if bg_sel.any() else 0.0
+                skin_sample = (
+                    now,
+                    float(bgr_mean[2]),
+                    float(bgr_mean[1]),
+                    float(bgr_mean[0]),
+                    bg_luma,
+                )
+        with self._lock:
+            self._faces_detected = len(detected_faces)
+            self._latest_face_mask_small = small_fmask
+            if skin_sample is not None:
+                self._skin_rgb_series.append(skin_sample)
+            elif not detected_faces:
+                self._skin_rgb_series.clear()
+        return fmask, face_motion
+
+    def _render_frame(
+        self,
+        frame: np.ndarray,
+        gray: np.ndarray,
+        cfg: _LiveConfig,
+        version: int,
+        effective_fps: float,
+        now: float,
+        start_time: float,
+        motion_artifact: bool,
+        fmask: np.ndarray | None,
+        bmask: np.ndarray | None,
+        view_person: PersonBox | None,
+        view_spot: BreathingSpot | None,
+        pipe: _PipelineState,
+    ) -> np.ndarray:
+        """Rebuild magnifiers when needed, update waveforms, and composite the output frame."""
+        w = frame.shape[1]
+        drift_tol = 0.35 if _is_network_stream(pipe.active_camera) else 0.2
+        fps_drifted = (
+            pipe.nominal_fps is None
+            and pipe.built_fps > 0
+            and abs(effective_fps - pipe.built_fps) / pipe.built_fps > drift_tol
+        )
+        if version != pipe.built_version or fps_drifted:
+            pipe.mag, warning = self._build_magnifier(cfg, effective_fps)
+            pipe.wave_filters = self._build_wave_filters(cfg, effective_fps)
+            if cfg.vitals and _BREATH_BAND[1] < effective_fps / 2:
+                pipe.breath_mag = Magnifier(
+                    effective_fps,
+                    _BREATH_BAND,
+                    18.0,
+                    "motion",
+                    sigma=3.0,
+                    noise_floor=0.015 if cfg.denoise else 0.0,
+                )
+                pipe.breath_wave_filter = Bandpass(
+                    effective_fps, _BREATH_BAND[0], _BREATH_BAND[1], 1
+                )
+            else:
+                pipe.breath_mag = None
+                pipe.breath_wave_filter = None
+            pipe.built_version = version
+            pipe.built_fps = effective_fps
+            with self._lock:
+                self._warning = warning
+
+        if pipe.wave_filters:
+            raw_sig = self._sample_signal(frame, gray, cfg, fmask, effective_fps)
+            vals: list[float] | None = None
+            if cfg.vitals:
+                p_val = (
+                    round(
+                        float(
+                            pipe.wave_filters[0](np.array([raw_sig], dtype=np.float32))[
+                                0
+                            ]
+                        ),
+                        4,
+                    )
+                    if raw_sig is not None
+                    else 0.0
+                )
+                b_raw = self._sample_breath_signal(gray, self._latest_face_mask_small)
+                b_val = (
+                    round(
+                        float(
+                            pipe.breath_wave_filter(
+                                np.array([b_raw], dtype=np.float32)
+                            )[0]
+                        ),
+                        4,
+                    )
+                    if pipe.breath_wave_filter is not None
+                    else 0.0
+                )
+                vals = [p_val, b_val]
+            elif raw_sig is not None:
+                sample = np.array([raw_sig], dtype=np.float32)
+                vals = [round(float(f(sample)[0]), 4) for f in pipe.wave_filters]
+            if vals is not None and all(math.isfinite(v) for v in vals):
+                with self._lock:
+                    self._wave_seq += 1
+                    self._wave_samples.append(
+                        (self._wave_seq, now - start_time, vals, motion_artifact)
+                    )
+
+        if pipe.mag is None:
+            return np.hstack([frame, frame]) if cfg.side_by_side else frame
+
+        feed = cv2.GaussianBlur(frame, (3, 3), 0.7) if cfg.denoise else frame
+        try:
+            out = pipe.mag(feed)
+        except ValueError as error:
+            pipe.mag = None
+            with self._lock:
+                self._warning = str(error)
+            out = frame
+        if cfg.vitals and pipe.breath_mag is not None:
+            try:
+                breath_out = pipe.breath_mag(feed)
+            except ValueError:
+                breath_out = frame
+            out = (
+                _blend(breath_out, out, fmask[..., None]) if fmask is not None else out
+            )
+        elif cfg.face_mask and fmask is not None:
+            out = _blend(frame, out, fmask[..., None])
+        elif cfg.baby_track and bmask is not None:
+            out = _blend(frame, out, bmask[..., None])
+        if cfg.xray:
+            out = self._render_xray(frame, out)
+        else:
+            self._xray_energy = None
+        if cfg.face_mask and fmask is not None and cfg.face_overlay:
+            out = draw_face_overlay(out, fmask)
+        elif (
+            cfg.baby_track
+            and cfg.face_overlay
+            and (view_person is not None or view_spot is not None)
+        ):
+            out = draw_baby_overlay(out, view_person, view_spot)
+        if cfg.split_pos is not None and not cfg.side_by_side:
+            sx = max(1, min(w - 1, round(w * cfg.split_pos)))
+            out = np.hstack([frame[:, :sx], out[:, sx:]])
+        elif cfg.side_by_side:
+            out = np.hstack([frame, out])
+        return out
+
     def _run(self) -> None:
-        active_camera = self._config.camera
-        active_camera_label = self._camera_label
-        active_camera_id = self._camera_id
-        mag: Magnifier | None = None
-        breath_mag: Magnifier | None = None
-        breath_wave_filter: Bandpass | None = None
-        wave_filters: list[Bandpass] = []
-        face_tracker: FaceTracker | None = None
-        baby_tracker: BabyTracker | None = None
-        locked_baby_zoom: tuple[float, float, float, float] | None = None
-        prev_crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
-        prev_frame_shape: tuple[int, int] | None = None
-        built_version = -1
-        built_fps = 0.0
-        nominal_fps = _stream_nominal_fps(self._capture, active_camera)
+        initial_cam = self._config.camera
+        nominal_fps = _stream_nominal_fps(self._capture, initial_cam)
+        pipe = _PipelineState(
+            active_camera=initial_cam,
+            active_camera_label=self._camera_label,
+            active_camera_id=self._camera_id,
+            nominal_fps=nominal_fps,
+            timestamps=deque(
+                maxlen=120
+                if (initial_cam is not None and _is_network_stream(initial_cam))
+                else 30
+            ),
+        )
         with self._lock:
             self._nominal_fps = nominal_fps
-        timestamps: deque[float] = deque(
-            maxlen=120
-            if (active_camera is not None and _is_network_stream(active_camera))
-            else 30
-        )
-        warmup = 0
-        was_paused = False
-        prev_gray: np.ndarray | None = None
-        prev_face_center: tuple[float, float] | None = None
         start_time = time.perf_counter()
         try:
             while not self._stop_event.is_set():
@@ -1468,42 +1771,29 @@ class _CameraSession:
                     if self._capture is not None:
                         self._capture.release()
                         self._capture = None
-                    if active_camera is not None:
-                        active_camera = None
-                        active_camera_label = None
-                        active_camera_id = None
-                        nominal_fps = None
-                        warmup = 0
-                        was_paused = False
-                        built_version = -1
-                        prev_crop = (0.0, 0.0, 1.0, 1.0)
-                        prev_frame_shape = None
-                        timestamps.clear()
-                        mag = None
-                        breath_mag = None
-                        prev_gray = None
-                        prev_face_center = None
-                        locked_baby_zoom = None
-                        if face_tracker is not None:
-                            face_tracker.reset()
-                        if baby_tracker is not None:
-                            baby_tracker.reset()
+                    if pipe.active_camera is not None:
+                        pipe.active_camera = None
+                        pipe.active_camera_label = None
+                        pipe.active_camera_id = None
+                        pipe.nominal_fps = None
+                        pipe.warmup = 0
+                        pipe.was_paused = False
                         self._close_recorder(record_error=False)
+                        self._reset_pipeline(
+                            pipe,
+                            clear_baby=True,
+                            clear_spectrum=True,
+                            clear_timestamps=True,
+                            reset_face_tracker=True,
+                            reset_baby_tracker=True,
+                            reset_geometry=True,
+                        )
                         with self._lock:
                             self._want_recording = False
                             self._config.paused = False
                             self._nominal_fps = None
                             self._fps = 0.0
                             self._frame_size = None
-                            self._history.clear()
-                            self._history_times.clear()
-                            self._baby_history.clear()
-                            self._spec_columns.clear()
-                            self._wave_samples.clear()
-                            self._skin_rgb_series.clear()
-                            self._hotspot_map = None
-                            self._locked_hz = None
-                            self._locked_peaks = []
                             self._breath_hz = None
                             self._faces_detected = 0
                             self._baby_detected = False
@@ -1519,109 +1809,79 @@ class _CameraSession:
                     continue
 
                 if paused:
-                    was_paused = True
+                    pipe.was_paused = True
                     if not want_rec:
                         self._close_recorder()
                     time.sleep(0.03)
                     continue
 
-                if was_paused:
-                    was_paused = False
-                    timestamps.clear()
-                    built_version = -1
-                    mag = None
-                    breath_mag = None
-                    prev_gray = None
-                    prev_face_center = None
-                    with self._lock:
-                        self._history.clear()
-                        self._history_times.clear()
-                        self._baby_history.clear()
-                        self._skin_rgb_series.clear()
-                        self._hotspot_map = None
+                if pipe.was_paused:
+                    pipe.was_paused = False
+                    self._reset_pipeline(pipe, clear_baby=True, clear_timestamps=True)
 
-                if target_cam != active_camera or self._capture is None:
+                if target_cam != pipe.active_camera or self._capture is None:
                     self._close_recorder()
                     with self._lock:
                         if (
                             self._want_recording
-                            and active_camera is not None
-                            and target_cam != active_camera
+                            and pipe.active_camera is not None
+                            and target_cam != pipe.active_camera
                         ):
                             self._want_recording = False
                     if self._switch_camera(target_cam):
-                        active_camera = target_cam
-                        active_camera_label = target_label
-                        active_camera_id = target_id
-                        nominal_fps = _stream_nominal_fps(self._capture, active_camera)
-                        warmup = 0
-                        built_version = -1
-                        prev_crop = (0.0, 0.0, 1.0, 1.0)
-                        prev_frame_shape = None
-                        timestamps = deque(
-                            maxlen=120 if _is_network_stream(active_camera) else 30
+                        pipe.active_camera = target_cam
+                        pipe.active_camera_label = target_label
+                        pipe.active_camera_id = target_id
+                        pipe.nominal_fps = _stream_nominal_fps(
+                            self._capture, pipe.active_camera
                         )
-                        mag = None
-                        breath_mag = None
-                        prev_gray = None
-                        prev_face_center = None
-                        locked_baby_zoom = None
-                        if face_tracker is not None:
-                            face_tracker.reset()
-                        if baby_tracker is not None:
-                            baby_tracker.reset()
+                        pipe.warmup = 0
+                        pipe.timestamps = deque(
+                            maxlen=120 if _is_network_stream(pipe.active_camera) else 30
+                        )
+                        self._reset_pipeline(
+                            pipe,
+                            clear_baby=True,
+                            clear_spectrum=True,
+                            reset_face_tracker=True,
+                            reset_baby_tracker=True,
+                            reset_geometry=True,
+                        )
                         with self._lock:
-                            self._nominal_fps = nominal_fps
-                            self._history.clear()
-                            self._history_times.clear()
-                            self._baby_history.clear()
-                            self._spec_columns.clear()
-                            self._wave_samples.clear()
-                            self._skin_rgb_series.clear()
-                            self._hotspot_map = None
-                            self._locked_hz = None
-                            self._locked_peaks = []
+                            self._nominal_fps = pipe.nominal_fps
                             self._dark_hint = None
                     else:
                         with self._lock:
                             # Only revert if user has not already picked a different source.
                             if self._config.camera == target_cam:
-                                self._config.camera = active_camera
-                                self._camera_label = active_camera_label
-                                self._camera_id = active_camera_id
+                                self._config.camera = pipe.active_camera
+                                self._camera_label = pipe.active_camera_label
+                                self._camera_id = pipe.active_camera_id
                         if self._capture is None:
                             time.sleep(0.05)
                             continue
 
                 assert self._capture is not None
-                assert active_camera is not None
+                assert pipe.active_camera is not None
                 ok, raw_frame = self._capture.read()
                 if not ok:
-                    if _is_network_stream(active_camera):
-                        recovered = self._reconnect_stream(active_camera)
+                    if _is_network_stream(pipe.active_camera):
+                        recovered = self._reconnect_stream(pipe.active_camera)
                         if recovered is not None:
                             raw_frame = recovered
-                            nominal_fps = _stream_nominal_fps(
-                                self._capture, active_camera
+                            pipe.nominal_fps = _stream_nominal_fps(
+                                self._capture, pipe.active_camera
                             )
-                            timestamps.clear()
-                            built_version = -1
-                            mag = None
-                            breath_mag = None
-                            prev_gray = None
-                            prev_face_center = None
+                            self._reset_pipeline(
+                                pipe, clear_baby=True, clear_timestamps=True
+                            )
                             with self._lock:
-                                self._nominal_fps = nominal_fps
-                                self._history.clear()
-                                self._history_times.clear()
-                                self._baby_history.clear()
-                                self._skin_rgb_series.clear()
-                                self._hotspot_map = None
+                                self._nominal_fps = pipe.nominal_fps
                         elif self._stop_event.is_set():
                             break
                         else:
                             self._fatal = OSError(
-                                f"lost connection to {_redact_source(active_camera)}"
+                                f"lost connection to {_redact_source(pipe.active_camera)}"
                             )
                             self._stop_event.set()
                             break
@@ -1631,58 +1891,15 @@ class _CameraSession:
                         break
 
                 now = time.perf_counter()
-
-                # Baby detection runs on a full-frame preview so it tracks across the whole crib
-                # even while digitally zoomed onto the baby at full native resolution.
-                baby_person: PersonBox | None = None
-                baby_spot: BreathingSpot | None = None
-                if cfg.baby_track:
-                    if baby_tracker is None:
-                        baby_tracker = BabyTracker(detect_every=15)
-                    preview = _downscale(raw_frame, min(max_width, 640))
-                    _, baby_person, baby_spot = baby_tracker.update(preview)
-                    b_gray = cv2.cvtColor(preview, cv2.COLOR_BGR2GRAY).astype(
-                        np.float32
-                    )
-                    while max(b_gray.shape) > 64:
-                        b_gray = cv2.pyrDown(b_gray)
-                    with self._lock:
-                        if (
-                            self._baby_history
-                            and self._baby_history[-1].shape != b_gray.shape
-                        ):
-                            self._baby_history.clear()
-                        self._baby_history.append(b_gray)
-                        self._baby_detected = baby_person is not None
-                        self._breathing_spot_locked = baby_spot is not None
-                    if cfg.zoom_roi and cfg.zoom_box is None:
-                        zb = baby_tracker.zoom_box()
-                        if zb is not None:
-                            if locked_baby_zoom is None:
-                                locked_baby_zoom = zb
-                            else:
-                                ox = locked_baby_zoom[0] + 0.5 * locked_baby_zoom[2]
-                                oy = locked_baby_zoom[1] + 0.5 * locked_baby_zoom[3]
-                                nx = zb[0] + 0.5 * zb[2]
-                                ny = zb[1] + 0.5 * zb[3]
-                                # Only re-frame if baby moved significantly so filter stays calm.
-                                if (
-                                    math.hypot(nx - ox, ny - oy) > 0.12
-                                    or abs(zb[2] - locked_baby_zoom[2]) > 0.15
-                                ):
-                                    locked_baby_zoom = zb
-                    else:
-                        locked_baby_zoom = None
-                else:
-                    locked_baby_zoom = None
-                    if baby_tracker is not None:
-                        baby_tracker.reset()
+                baby_person, baby_spot = self._step_baby(
+                    raw_frame, cfg, max_width, pipe
+                )
 
                 # Apply lossless native-resolution crop BEFORE downscaling when zooming.
                 zoom_target = (
                     cfg.zoom_box
                     if cfg.zoom_box is not None
-                    else (locked_baby_zoom if cfg.zoom_roi else None)
+                    else (pipe.locked_baby_zoom if cfg.zoom_roi else None)
                 )
                 if zoom_target is not None:
                     cropped, active_crop, zoom_factor = _crop_native_box(
@@ -1698,23 +1915,13 @@ class _CameraSession:
 
                 # Reset temporal state whenever the zoom crop or frame geometry changes
                 # (prevents mixed-shape crashes and cross-cut filter ghosts).
-                if active_crop != prev_crop or (
-                    prev_frame_shape is not None and prev_frame_shape != (h, w)
+                if active_crop != pipe.prev_crop or (
+                    pipe.prev_frame_shape is not None
+                    and pipe.prev_frame_shape != (h, w)
                 ):
-                    built_version = -1
-                    mag = None
-                    breath_mag = None
-                    prev_gray = None
-                    prev_face_center = None
-                    if face_tracker is not None:
-                        face_tracker.reset()
-                    with self._lock:
-                        self._history.clear()
-                        self._history_times.clear()
-                        self._skin_rgb_series.clear()
-                        self._hotspot_map = None
-                prev_crop = active_crop
-                prev_frame_shape = (h, w)
+                    self._reset_pipeline(pipe, reset_face_tracker=True)
+                pipe.prev_crop = active_crop
+                pipe.prev_frame_shape = (h, w)
 
                 # Project baby boxes into the active (possibly zoomed) viewport.
                 view_person: PersonBox | None = None
@@ -1751,17 +1958,17 @@ class _CameraSession:
                         interpolation=cv2.INTER_AREA,
                     )
 
-                warmup += 1
-                if warmup == 10 and isinstance(active_camera, int):
+                pipe.warmup += 1
+                if pipe.warmup == 10 and isinstance(pipe.active_camera, int):
                     _lock_exposure(self._capture)
-                if warmup >= 15:
+                if pipe.warmup >= 15:
                     dark = float(gray.mean()) < 1.0
                     if dark:
                         hint = (
-                            f"Stream {_redact_source(active_camera)} looks completely dark."
-                            if isinstance(active_camera, str)
+                            f"Stream {_redact_source(pipe.active_camera)} looks completely dark."
+                            if isinstance(pipe.active_camera, str)
                             else (
-                                f"Camera {active_camera} looks completely dark — try switching "
+                                f"Camera {pipe.active_camera} looks completely dark — try switching "
                                 "cameras above (on macOS, index 0 is often iPhone Continuity Camera)."
                             )
                         )
@@ -1770,80 +1977,25 @@ class _CameraSession:
                     with self._lock:
                         self._dark_hint = hint
 
-                timestamps.append(now)
+                pipe.timestamps.append(now)
                 measured_fps = (
-                    (len(timestamps) - 1) / (timestamps[-1] - timestamps[0])
-                    if len(timestamps) >= 5 and timestamps[-1] > timestamps[0]
+                    (len(pipe.timestamps) - 1)
+                    / (pipe.timestamps[-1] - pipe.timestamps[0])
+                    if len(pipe.timestamps) >= 5
+                    and pipe.timestamps[-1] > pipe.timestamps[0]
                     else 0.0
                 )
-                effective_fps = nominal_fps if nominal_fps is not None else measured_fps
+                effective_fps = (
+                    pipe.nominal_fps if pipe.nominal_fps is not None else measured_fps
+                )
 
-                fmask: np.ndarray | None = None
-                face_motion = 0.0
-                if cfg.face_mask:
-                    if face_tracker is None:
-                        face_tracker = FaceTracker(detect_every=3)
-                    fmask, detected_faces = face_tracker.update(
-                        frame, skin=cfg.skin_only
-                    )
-                    if detected_faces:
-                        c0 = detected_faces[0].center
-                        if prev_face_center is not None:
-                            size = max(
-                                detected_faces[0].box[2], detected_faces[0].box[3], 1.0
-                            )
-                            face_motion = (
-                                math.hypot(
-                                    c0[0] - prev_face_center[0],
-                                    c0[1] - prev_face_center[1],
-                                )
-                                / size
-                            )
-                        prev_face_center = c0
-                    else:
-                        prev_face_center = None
-                    small_fmask = (
-                        cv2.resize(
-                            fmask,
-                            (gray.shape[1], gray.shape[0]),
-                            interpolation=cv2.INTER_AREA,
-                        )
-                        if detected_faces
-                        else None
-                    )
-                    skin_sample: tuple[float, float, float, float, float] | None = None
-                    if detected_faces:
-                        weights = fmask > 0.35
-                        if weights.any():
-                            bgr_mean = frame[weights].mean(axis=0)
-                            bg_sel = fmask < 0.05
-                            bg_luma = (
-                                float(frame[bg_sel].mean()) if bg_sel.any() else 0.0
-                            )
-                            skin_sample = (
-                                now,
-                                float(bgr_mean[2]),
-                                float(bgr_mean[1]),
-                                float(bgr_mean[0]),
-                                bg_luma,
-                            )
-                    with self._lock:
-                        self._faces_detected = len(detected_faces)
-                        self._latest_face_mask_small = small_fmask
-                        if skin_sample is not None:
-                            self._skin_rgb_series.append(skin_sample)
-                        elif not detected_faces:
-                            self._skin_rgb_series.clear()
-                elif face_tracker is not None:
-                    face_tracker.reset()
-                    prev_face_center = None
-
+                fmask, face_motion = self._step_face(frame, gray, cfg, now, pipe)
                 scene_motion = (
-                    spatial_motion_score(prev_gray, gray)
-                    if prev_gray is not None
+                    spatial_motion_score(pipe.prev_gray, gray)
+                    if pipe.prev_gray is not None
                     else 0.0
                 )
-                prev_gray = gray
+                pipe.prev_gray = gray
                 if scene_motion > 0.035 or face_motion > 0.025:
                     self._motion_hold_until = now + 0.6
                 motion_artifact = now < self._motion_hold_until
@@ -1861,142 +2013,37 @@ class _CameraSession:
                     if effective_fps > 0:
                         self._fps = effective_fps
 
-                if warmup > 10 and effective_fps > 0:
-                    self._update_spectrum(now, baby_tracker=baby_tracker)
+                if pipe.warmup > 10 and effective_fps > 0:
+                    self._update_spectrum(now, baby_tracker=pipe.baby_tracker)
                     # Re-read version/cfg in case auto-tune honed the frequency band.
                     with self._lock:
                         version = self._config_version
                         cfg = _LiveConfig(**self._config.__dict__)
 
-                out = frame
-                if warmup > 10 and effective_fps > 0:
-                    drift_tol = 0.35 if _is_network_stream(active_camera) else 0.2
-                    fps_drifted = (
-                        nominal_fps is None
-                        and built_fps > 0
-                        and abs(effective_fps - built_fps) / built_fps > drift_tol
+                out = (
+                    self._render_frame(
+                        frame,
+                        gray,
+                        cfg,
+                        version,
+                        effective_fps,
+                        now,
+                        start_time,
+                        motion_artifact,
+                        fmask,
+                        bmask,
+                        view_person,
+                        view_spot,
+                        pipe,
                     )
-                    if version != built_version or fps_drifted:
-                        mag, warning = self._build_magnifier(cfg, effective_fps)
-                        wave_filters = self._build_wave_filters(cfg, effective_fps)
-                        if cfg.vitals and _BREATH_BAND[1] < effective_fps / 2:
-                            breath_mag = Magnifier(
-                                effective_fps,
-                                _BREATH_BAND,
-                                18.0,
-                                "motion",
-                                sigma=3.0,
-                                noise_floor=0.015 if cfg.denoise else 0.0,
-                            )
-                            breath_wave_filter = Bandpass(
-                                effective_fps, _BREATH_BAND[0], _BREATH_BAND[1], 1
-                            )
-                        else:
-                            breath_mag = None
-                            breath_wave_filter = None
-                        built_version = version
-                        built_fps = effective_fps
-                        with self._lock:
-                            self._warning = warning
-                    if wave_filters:
-                        raw_sig = self._sample_signal(
-                            frame, gray, cfg, fmask, effective_fps
-                        )
-                        vals: list[float] | None = None
-                        if cfg.vitals:
-                            p_val = (
-                                round(
-                                    float(
-                                        wave_filters[0](
-                                            np.array([raw_sig], dtype=np.float32)
-                                        )[0]
-                                    ),
-                                    4,
-                                )
-                                if raw_sig is not None
-                                else 0.0
-                            )
-                            b_raw = self._sample_breath_signal(
-                                gray, self._latest_face_mask_small
-                            )
-                            b_val = (
-                                round(
-                                    float(
-                                        breath_wave_filter(
-                                            np.array([b_raw], dtype=np.float32)
-                                        )[0]
-                                    ),
-                                    4,
-                                )
-                                if breath_wave_filter is not None
-                                else 0.0
-                            )
-                            vals = [p_val, b_val]
-                        elif raw_sig is not None:
-                            sample = np.array([raw_sig], dtype=np.float32)
-                            vals = [round(float(f(sample)[0]), 4) for f in wave_filters]
-                        if vals is not None and all(math.isfinite(v) for v in vals):
-                            with self._lock:
-                                self._wave_seq += 1
-                                self._wave_samples.append(
-                                    (
-                                        self._wave_seq,
-                                        now - start_time,
-                                        vals,
-                                        motion_artifact,
-                                    )
-                                )
-                    if mag is not None:
-                        feed = (
-                            cv2.GaussianBlur(frame, (3, 3), 0.7)
-                            if cfg.denoise
-                            else frame
-                        )
-                        try:
-                            out = mag(feed)
-                        except ValueError as error:
-                            mag = None
-                            with self._lock:
-                                self._warning = str(error)
-                            out = frame
-                        if cfg.vitals and breath_mag is not None:
-                            try:
-                                breath_out = breath_mag(feed)
-                            except ValueError:
-                                breath_out = frame
-                            out = (
-                                _blend(breath_out, out, fmask[..., None])
-                                if fmask is not None
-                                else out
-                            )
-                        elif cfg.face_mask and fmask is not None:
-                            out = _blend(frame, out, fmask[..., None])
-                        elif cfg.baby_track and bmask is not None:
-                            out = _blend(frame, out, bmask[..., None])
-                        if cfg.xray:
-                            out = self._render_xray(frame, out)
-                        else:
-                            self._xray_energy = None
-                        if cfg.face_mask and fmask is not None and cfg.face_overlay:
-                            out = draw_face_overlay(out, fmask)
-                        elif (
-                            cfg.baby_track
-                            and cfg.face_overlay
-                            and (view_person is not None or view_spot is not None)
-                        ):
-                            out = draw_baby_overlay(out, view_person, view_spot)
-                        if cfg.split_pos is not None and not cfg.side_by_side:
-                            sx = max(1, min(w - 1, round(w * cfg.split_pos)))
-                            out = np.hstack([frame[:, :sx], out[:, sx:]])
-                        elif cfg.side_by_side:
-                            out = np.hstack([frame, out])
-                    elif cfg.side_by_side:
-                        out = np.hstack([frame, frame])
+                    if pipe.warmup > 10 and effective_fps > 0
+                    else frame
+                )
 
                 self._publish(out)
                 with self._lock:
                     self._frames_shown += 1
-                if warmup > 10 and effective_fps > 0:
+                if pipe.warmup > 10 and effective_fps > 0:
                     self._record_frame(out, effective_fps)
         finally:
             if self._recorder is not None:
@@ -2008,176 +2055,6 @@ class _CameraSession:
                 self._capture = None
             with self._frame_cond:
                 self._frame_cond.notify_all()
-
-
-_MAX_JSON_BODY = 65_536
-
-
-def _is_valid_host(host: str | None, port: int) -> bool:
-    """Reject DNS-rebinding requests whose Host header isn't this local server."""
-    if not host:
-        return True
-    low = host.strip().lower()
-    allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
-    if port == 80:
-        allowed |= {"127.0.0.1", "localhost", "[::1]"}
-    return low in allowed
-
-
-def _is_local_origin(origin: str | None, port: int) -> bool:
-    if not origin:
-        return True
-    parsed = urlparse(origin)
-    try:
-        origin_port = parsed.port if parsed.port is not None else 80
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "http"
-        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        and origin_port == port
-    )
-
-
-def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
-    html_bytes = HTML.encode("utf-8")
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
-
-        def _server_port(self) -> int:
-            return int(getattr(self.server, "server_port", 0))
-
-        def _check_request_origin(self, *, require_origin: bool = False) -> bool:
-            port = self._server_port()
-            if not _is_valid_host(self.headers.get("Host"), port):
-                self._send_json({"error": "forbidden host"}, HTTPStatus.FORBIDDEN)
-                return False
-            if self.headers.get("Sec-Fetch-Site") == "cross-site":
-                self._send_json(
-                    {"error": "forbidden cross-site request"}, HTTPStatus.FORBIDDEN
-                )
-                return False
-            if require_origin and not _is_local_origin(
-                self.headers.get("Origin"), port
-            ):
-                self._send_json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
-                return False
-            return True
-
-        def _send_json(
-            self, payload: dict[str, Any], status: int = HTTPStatus.OK
-        ) -> None:
-            body = json.dumps(payload, allow_nan=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > _MAX_JSON_BODY:
-                raise ValueError(f"request body too large (max {_MAX_JSON_BODY} bytes)")
-            raw = self.rfile.read(length) if length > 0 else b"{}"
-            data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise TypeError("expected a JSON object")
-            return data
-
-        def do_GET(self) -> None:  # noqa: N802
-            if not self._check_request_origin():
-                return
-            parsed = urlparse(self.path)
-            path = parsed.path
-            if path == "/":
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.end_headers()
-                self.wfile.write(html_bytes)
-            elif path == "/api/state":
-                self._send_json(session.state())
-            elif path == "/api/spectrum":
-                qs = parse_qs(parsed.query)
-                try:
-                    since = int(qs.get("since", ["0"])[0])
-                    wave_since = int(qs.get("wave_since", ["0"])[0])
-                except ValueError:
-                    self._send_json(
-                        {"error": "since and wave_since must be integers"},
-                        HTTPStatus.BAD_REQUEST,
-                    )
-                    return
-                self._send_json(session.spectrum(since=since, wave_since=wave_since))
-            elif path == "/stream":
-                self.send_response(HTTPStatus.OK)
-                self.send_header(
-                    "Content-Type", "multipart/x-mixed-replace; boundary=frame"
-                )
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                seq = -1
-                try:
-                    while not session.stopped:
-                        seq, jpeg = session.next_jpeg(seq, timeout=1.0)
-                        if jpeg is None:
-                            continue
-                        header = (
-                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                            + str(len(jpeg)).encode("ascii")
-                            + b"\r\n\r\n"
-                        )
-                        self.wfile.write(header + jpeg + b"\r\n")
-                        self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
-            else:
-                self.send_error(HTTPStatus.NOT_FOUND)
-
-        def do_POST(self) -> None:  # noqa: N802
-            if not self._check_request_origin(require_origin=True):
-                return
-            path = urlparse(self.path).path
-            try:
-                body = self._read_json()
-                if path == "/api/config":
-                    self._send_json(session.update_config(body))
-                elif path == "/api/preset":
-                    self._send_json(session.apply_preset(str(body.get("name", ""))))
-                elif path == "/api/detect":
-                    self._send_json({"peaks": session.detect_frequencies()})
-                elif path == "/api/reolink/discover":
-                    raw_host = body.get("host")
-                    raw_user = body.get("username")
-                    raw_pass = body.get("password")
-                    self._send_json(
-                        session.discover_reolink(
-                            raw_host if isinstance(raw_host, str) else "",
-                            raw_user if isinstance(raw_user, str) else "admin",
-                            raw_pass if isinstance(raw_pass, str) else "",
-                        )
-                    )
-                elif path == "/api/record":
-                    self._send_json(session.set_recording(bool(body.get("recording"))))
-                elif path == "/api/stop":
-                    self._send_json({"stopped": True})
-                    threading.Thread(target=session.stop, daemon=True).start()
-                else:
-                    self.send_error(HTTPStatus.NOT_FOUND)
-            except (
-                ValueError,
-                TypeError,
-                KeyError,
-                PermissionError,
-                OSError,
-                json.JSONDecodeError,
-            ) as error:
-                self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
-
-    return Handler
 
 
 def _macos_cameras() -> list[tuple[int, str, str]]:
@@ -2283,14 +2160,16 @@ def magnify_camera(
     idle without turning on any camera until the user picks a local, Reolink, or RTSP
     source. Returns frames processed.
     """
-    if not 0 < freq[0] < freq[1]:
+    if not (0 < freq[0] < freq[1] < math.inf):
         raise ValueError(
             f"need 0 < freq_min < freq_max, got {freq[0]:g}-{freq[1]:g} Hz"
         )
+    if amplification is not None and not (0 <= amplification < math.inf):
+        raise ValueError(f"amplification must be non-negative, got {amplification}")
     if mode not in ("motion", "color"):
         raise ValueError(f"mode must be 'motion' or 'color', got {mode!r}")
-    if max_width < 1:
-        raise ValueError(f"max_width must be positive, got {max_width}")
+    if max_width < 64:
+        raise ValueError(f"max_width must be positive and at least 64, got {max_width}")
     if not 0 <= port <= 65535:
         raise ValueError(f"port must be between 0 and 65535, got {port}")
     out_path: Path | None = None
@@ -2308,6 +2187,7 @@ def magnify_camera(
         )
 
     default_amp = 50.0 if mode == "color" else 20.0
+    preset_spec = _LIVE_PRESETS.get(preset, {}) if preset else {}
     config = _LiveConfig(
         freq=freq,
         amplification=float(amplification)
@@ -2324,15 +2204,13 @@ def magnify_camera(
         region=_validate_region(options["region"]) if options.get("region") else None,
         auto_tune=auto_tune,
         denoise=denoise,
-        auto_range=_PRESET_SEARCH_RANGES.get(preset, (0.15, 6.0))
-        if preset
-        else (0.15, 6.0),
+        auto_range=preset_spec.get("auto_range", (0.15, 6.0)),
         active_preset=preset,
-        face_mask=preset in ("pulse", "vitals"),
-        track_motion=preset in ("pulse", "vitals"),
-        vitals=preset == "vitals",
-        baby_track=preset == "baby-breathing",
-        zoom_roi=preset == "baby-breathing",
+        face_mask=bool(preset_spec.get("face_mask", False)),
+        track_motion=bool(preset_spec.get("track_motion", False)),
+        vitals=bool(preset_spec.get("vitals", False)),
+        baby_track=bool(preset_spec.get("baby_track", False)),
+        zoom_roi=bool(preset_spec.get("zoom_roi", False)),
         camera=resolved_camera,
         max_width=max_width,
     )

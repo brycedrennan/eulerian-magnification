@@ -136,3 +136,11 @@ def test_hotspot_power_spectrum_cancels_global_iframe_flicker():
     assert hotspot is not None
     peak_idx = int(np.argmax(power[2:])) + 2
     assert float(freqs[peak_idx]) == pytest.approx(0.5, abs=0.08)
+
+    # 4-D RGB stacks reduce cleanly to 1-D power and 2-D hotspot.
+    rgb_frames = np.repeat(frames[..., None], 3, axis=-1)
+    f4, p4, h4 = hotspot_power_spectrum(
+        rgb_frames, fps, 0.25, 1.2, cancel_global_flicker=True
+    )
+    assert p4.ndim == 1 and len(p4) == len(f4)
+    assert h4 is not None and h4.shape == (32, 32)

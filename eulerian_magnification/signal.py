@@ -161,6 +161,13 @@ def harmonic_rank_peaks(
     return kept
 
 
+def noise_floor_median(power: np.ndarray) -> float:
+    """Robust median noise floor of an rFFT power spectrum (skipping DC and bin-1 drift)."""
+    usable = power[2:]
+    pos = usable[usable > 0]
+    return float(np.median(pos)) if len(pos) else 1.0
+
+
 def hotspot_power_spectrum(
     frames: Sequence[np.ndarray] | np.ndarray,
     fps: float,
@@ -181,6 +188,8 @@ def hotspot_power_spectrum(
     n = len(stack)
     if n < 4:
         return np.array([], np.float64), np.array([], np.float64), None
+    if stack.ndim > 3:
+        stack = stack.mean(axis=tuple(range(3, stack.ndim)))
 
     is_spatial = stack.ndim >= 3 and stack.shape[1] * stack.shape[2] >= 16
     if cancel_global_flicker and is_spatial:
