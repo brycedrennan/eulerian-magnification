@@ -108,6 +108,7 @@ class _CameraSession:
         self._fps: float = 0.0
         self._frame_size: tuple[int, int] | None = None
         self._warning: str | None = None
+        self._dark_hint: str | None = None
         self._error: str | None = None
         self._fatal: Exception | None = None
 
@@ -169,7 +170,7 @@ class _CameraSession:
                 "recording_path": self._recording_path.name
                 if self._want_recording and self._recording_path
                 else None,
-                "warning": self._warning,
+                "warning": self._warning or self._dark_hint,
                 "error": self._error,
                 "presets": list(PRESETS),
             }
@@ -467,6 +468,16 @@ class _CameraSession:
                 warmup += 1
                 if warmup == 10:
                     _lock_exposure(self._capture)
+                if warmup >= 15:
+                    dark = float(gray.mean()) < 1.0
+                    hint = (
+                        f"Camera {active_camera} looks completely dark — try switching "
+                        "cameras above (on macOS, index 0 is often iPhone Continuity Camera)."
+                        if dark
+                        else None
+                    )
+                    with self._lock:
+                        self._dark_hint = hint
 
                 timestamps.append(now)
                 measured_fps = (

@@ -240,6 +240,11 @@ HTML = """<!doctype html>
     <span class="pill rec" id="rec-pill" style="display:none">REC</span>
   </div>
   <div class="hud">
+    <label class="mono" style="display:flex;align-items:center;gap:6px">
+      Camera
+      <input id="cam-idx" type="number" min="0" max="16" step="1" style="width:54px">
+      <button id="cam-apply">Switch</button>
+    </label>
     <button id="record-btn" class="danger">Record</button>
     <button id="quit-btn">Quit</button>
   </div>
@@ -344,13 +349,6 @@ HTML = """<!doctype html>
         <div class="field">
           <div class="field-head"><span>Filter order</span><span class="mono" id="order-val"></span></div>
           <input id="order" type="range" min="1" max="4" step="1">
-        </div>
-        <div class="field">
-          <div class="field-head"><span>Camera index</span></div>
-          <div class="slider-row">
-            <input id="cam-idx" type="number" min="0" max="16" step="1">
-            <button id="cam-apply">Switch</button>
-          </div>
         </div>
       </div>
     </details>
