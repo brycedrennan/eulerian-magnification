@@ -63,9 +63,11 @@ def _warp_filter_state(
     """Compute backward dense optical flow (curr -> prev) and advect `bandpass` state."""
     gh, gw = gray.shape
     sh, sw = small.shape[:2]
-    if min(gh, gw) < 12 or min(sh, sw) < 2:
+    if min(gh, gw) < 16 or min(sh, sw) < 2:
         return
     flow = dis.calc(gray, prev_gray, np.zeros((gh, gw, 2), np.float32))
+    if not np.isfinite(flow).all():
+        return
 
     # Photometric consistency check at flow resolution to softly reset occluded pixels.
     gx = np.arange(gw, dtype=np.float32)[None, :] + flow[..., 0]

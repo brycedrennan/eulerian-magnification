@@ -144,3 +144,18 @@ def test_hotspot_power_spectrum_cancels_global_iframe_flicker():
     )
     assert p4.ndim == 1 and len(p4) == len(f4)
     assert h4 is not None and h4.shape == (32, 32)
+
+    # Smooth localized rhythm on noisier background keeps high SNR above background floor.
+    from eulerian_magnification.signal import noise_floor_median
+
+    smooth = rng.normal(100.0, 2.0, (120, 32, 32)).astype(np.float32)
+    smooth[:, 10:20, 10:20] = (
+        rng.normal(150.0, 0.1, (120, 10, 10)).astype(np.float32)
+        + (5.0 * np.sin(2 * np.pi * 0.5 * np.arange(120) / 20.0))[:, None, None]
+    )
+    fs, ps, _ = hotspot_power_spectrum(
+        smooth, 20.0, 0.25, 1.2, cancel_global_flicker=True
+    )
+    pk = int(np.argmax(ps[2:])) + 2
+    assert float(fs[pk]) == pytest.approx(0.5, abs=0.08)
+    assert float(ps[pk]) / noise_floor_median(ps) > 20.0

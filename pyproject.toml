@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "See the invisible: magnify tiny movements and color changes in video, like breathing, a pulse or vibration."
 readme = "README.md"
 authors = [{ name = "Bryce Drennan", email = "eulerian-magnify@brycedrennan.com" }]
-license = "MIT"
+license = "MIT AND Apache-2.0"
 license-files = [
     "LICENSE.txt",
     "eulerian_magnification/models/LICENSE.txt",

@@ -92,6 +92,18 @@ def test_baby_tracker_hybrid_person_plus_breathing_and_overlay(monkeypatch):
     assert mask_spot[90, 224] > 0.7
     assert mask_spot[10, 10] == 0.0
 
+    # Smooth IR-lit chest (lower noise than dark background) must still lock cleanly.
+    rng = np.random.default_rng(7)
+    t = np.arange(120) / 20.0
+    smooth_scene = rng.normal(100.0, 2.0, (120, 36, 64)).astype(np.float32)
+    smooth_scene[:, 12:24, 24:40] = (
+        rng.normal(150.0, 0.1, (120, 12, 16)).astype(np.float32)
+        + (5.0 * np.sin(2 * np.pi * 0.5 * t))[:, None, None]
+    )
+    smooth_spot = find_breathing_spot(smooth_scene, 20.0)
+    assert smooth_spot is not None
+    assert smooth_spot.hz == pytest.approx(0.5, abs=0.08)
+
     # Off-crop projected person boxes must not paint a stray 1px border line.
     off_crop = draw_baby_overlay(
         frame, PersonBox(box=(1.2, 0.1, 0.2, 0.3), score=0.9), None

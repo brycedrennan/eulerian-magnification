@@ -83,9 +83,17 @@ def test_track_motion_reduces_ghosting_on_moving_pulsing_face():
     assert ghost_tracked < 0.5 * ghost_plain
     assert pulse_tracked > 30.0  # strong 1.2 Hz pulse preserved inside moving face
 
-    # Tiny synthetic frames (<12px) skip optical-flow advection instead of crashing DIS.
+    # Tiny synthetic frames (<12px) and wide/thin strips (12..15px tall) skip NaN DIS flow.
     tiny = [np.full((8, 8, 3), 100, np.uint8) for _ in range(10)]
     out_tiny = list(
         magnify_color(tiny, FPS, 0.9, 1.5, amplification=10, level=1, track_motion=True)
     )
     assert len(out_tiny) == 10 and out_tiny[0].shape == (8, 8, 3)
+
+    strip = [np.full((14, 240, 3), 128, np.uint8) for _ in range(5)]
+    out_strip = list(
+        magnify_color(
+            strip, FPS, 0.9, 1.5, amplification=10, level=1, track_motion=True
+        )
+    )
+    assert out_strip[-1].mean() == pytest.approx(128.0, abs=1.0)

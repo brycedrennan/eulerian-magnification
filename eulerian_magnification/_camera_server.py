@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from importlib import resources
@@ -96,12 +97,13 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
             self, payload: dict[str, Any], status: int = HTTPStatus.OK
         ) -> None:
             body = json.dumps(payload, allow_nan=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
@@ -146,10 +148,13 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 seq = -1
+                sent_frame = False
                 try:
                     while not session.stopped:
                         seq, jpeg = session.next_jpeg(seq, timeout=1.0)
                         if jpeg is None:
+                            if sent_frame:
+                                return
                             continue
                         header = (
                             b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
@@ -158,6 +163,7 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
                         )
                         self.wfile.write(header + jpeg + b"\r\n")
                         self.wfile.flush()
+                        sent_frame = True
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
             else:
@@ -189,8 +195,10 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/record":
                     self._send_json(session.set_recording(bool(body.get("recording"))))
                 elif path == "/api/stop":
-                    self._send_json({"stopped": True})
-                    threading.Thread(target=session.stop, daemon=True).start()
+                    try:
+                        self._send_json({"stopped": True})
+                    finally:
+                        threading.Thread(target=session.stop, daemon=True).start()
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
             except (

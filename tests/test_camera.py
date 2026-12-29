@@ -695,8 +695,49 @@ def test_security_headers_and_live_mode_state_invariants(monkeypatch):
         _, st = _http_json(f"{url}api/config", {"camera": 0})
         assert st["paused"] is False
         _wait_for_frames(url, st["frames"] + 15)
+
+        # /stream closes cleanly when an active camera stops (no idle thread leak).
+        with urllib.request.urlopen(f"{url}stream", timeout=5) as resp:
+            chunk = resp.read(256)
+            assert b"--frame" in chunk
+            _http_json(f"{url}api/config", {"camera": None})
+            # Server exits the stream loop once _jpeg transitions to None.
+            rest = resp.read()
+            assert isinstance(rest, bytes)
     finally:
         with suppress(Exception):
             _http_json(f"{url}api/stop", {})
         thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_autotune_unlocks_when_signal_disappears_and_empty_frame_does_not_hang(
+    monkeypatch,
+):
+    from eulerian_magnification.camera import _CameraSession, _LiveConfig
+
+    # 1. Auto-tune unlocks after 4 weak ticks even when find_peaks returns no in-range peak.
+    sess = _CameraSession(
+        None, _LiveConfig(freq=(0.8, 2.0), amplification=20.0, mode="motion")
+    )
+    sess._locked_hz = 1.2
+    sess._locked_peaks = [1.2]
+    t0 = 10.0
+    for i in range(40):
+        sess._history.append(np.full((32, 32), 100, dtype=np.uint8))
+        sess._history_times.append(t0 + i / 30.0)
+    for step in range(4):
+        sess._update_spectrum(t0 + 2.0 + step * 0.5)
+    assert sess._locked_hz is None
+    assert sess._locked_peaks == []
+
+    # 2. A capture returning (True, None) fails cleanly instead of hanging magnify_camera.
+    class _NoneFrameCam(FakeCamera):
+        def read(self):
+            return True, None
+
+    cam = _NoneFrameCam(frames=5)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _i: cam)
+    monkeypatch.setattr("webbrowser.open", lambda _u: True)
+    with pytest.raises(OSError, match="stopped sending video"):
+        em.magnify_camera((0.4, 3.0), camera=0, open_browser=False)

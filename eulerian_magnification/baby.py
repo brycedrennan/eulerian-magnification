@@ -195,7 +195,7 @@ def find_breathing_spot(
     # 1. Remove per-frame brightness shifts and compute per-pixel temporal spectrum.
     centered = stack - stack.mean(axis=(1, 2), keepdims=True)
     win = np.hanning(n).astype(np.float32)[:, None, None]
-    detrended = detrend(centered, axis=0, type="linear") * win
+    detrended = detrend(centered - centered[0:1], axis=0, type="linear") * win
     freqs = scipy.fft.rfftfreq(n, d=1.0 / fps)
     spec_px = np.abs(scipy.fft.rfft(detrended, axis=0)) ** 2
 
@@ -253,7 +253,10 @@ def find_breathing_spot(
     blob_mask = labels == best_lbl
     # Measure exact breathing frequency & SNR directly on the winning blob.
     blob_spec = excess[:, blob_mask].mean(axis=1)
-    noise_med = noise_floor_median(blob_spec)
+    bg_med = float(np.median(bg_spec[2:])) if len(bg_spec) > 2 else 0.0
+    noise_med = max(float(np.median(blob_spec[2:])), bg_med)
+    if noise_med <= 0.0:
+        noise_med = noise_floor_median(blob_spec)
     band_slice = blob_spec[band_indices]
     local_idx = int(np.argmax(band_slice))
     peak_bin = int(band_indices[local_idx])

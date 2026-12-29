@@ -1112,7 +1112,6 @@ class _CameraSession:
                 self._config_version != start_version
                 or not self._config.auto_tune
                 or not auto_tune
-                or not in_range
                 or motion_artifact
             ):
                 return
@@ -1388,7 +1387,7 @@ class _CameraSession:
             new_cap = _open_capture(source)
             if new_cap.isOpened():
                 ok, frame = new_cap.read()
-                if ok and frame is not None:
+                if ok and frame is not None and frame.size > 0:
                     self._capture = new_cap
                     with self._lock:
                         self._warning = None
@@ -1478,6 +1477,8 @@ class _CameraSession:
         pipe.breath_mag = None
         pipe.prev_gray = None
         pipe.prev_face_center = None
+        self._xray_energy = None
+        self._xray_peak = 12.0
         if clear_timestamps:
             pipe.timestamps.clear()
         if reset_geometry:
@@ -1495,11 +1496,26 @@ class _CameraSession:
             self._hotspot_map = None
             if clear_baby:
                 self._baby_history.clear()
+            if reset_face_tracker:
+                self._faces_detected = 0
+                self._latest_face_mask_small = None
+            if reset_baby_tracker:
+                self._baby_detected = False
+                self._breathing_spot_locked = False
             if clear_spectrum:
                 self._spec_columns.clear()
                 self._wave_samples.clear()
+                self._peaks = []
+                self._snr = 0.0
                 self._locked_hz = None
                 self._locked_peaks = []
+                self._candidate_peaks = []
+                self._candidate_hits = 0
+                self._weak_ticks = 0
+                self._breath_hz = None
+                self._breath_snr = 0.0
+                self._motion_artifact = False
+                self._motion_hold_until = -1e9
 
     def _step_baby(
         self,
@@ -1794,10 +1810,6 @@ class _CameraSession:
                             self._nominal_fps = None
                             self._fps = 0.0
                             self._frame_size = None
-                            self._breath_hz = None
-                            self._faces_detected = 0
-                            self._baby_detected = False
-                            self._breathing_spot_locked = False
                             self._zoom_factor = 1.0
                             self._dark_hint = None
                             self._warning = None
@@ -1849,7 +1861,9 @@ class _CameraSession:
                         )
                         with self._lock:
                             self._nominal_fps = pipe.nominal_fps
+                            self._zoom_factor = 1.0
                             self._dark_hint = None
+                            self._warning = None
                     else:
                         with self._lock:
                             # Only revert if user has not already picked a different source.
@@ -1864,7 +1878,7 @@ class _CameraSession:
                 assert self._capture is not None
                 assert pipe.active_camera is not None
                 ok, raw_frame = self._capture.read()
-                if not ok:
+                if not ok or raw_frame is None or raw_frame.size == 0:
                     if _is_network_stream(pipe.active_camera):
                         recovered = self._reconnect_stream(pipe.active_camera)
                         if recovered is not None:
@@ -2045,7 +2059,11 @@ class _CameraSession:
                     self._frames_shown += 1
                 if pipe.warmup > 10 and effective_fps > 0:
                     self._record_frame(out, effective_fps)
+        except (cv2.error, OSError, ValueError, RuntimeError) as error:
+            if not self._stop_event.is_set():
+                self._fatal = error
         finally:
+            self._stop_event.set()
             if self._recorder is not None:
                 with suppress(OSError):
                     self._recorder.close()
