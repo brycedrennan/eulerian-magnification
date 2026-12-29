@@ -174,10 +174,11 @@ def discover_reolink_cameras(
                     token = str(tok)
                     break
             err_obj = _as_dict(entry.get("error"))
-            detail = str(err_obj.get("detail") or "login rejected")
+            raw_detail = str(err_obj.get("detail") or "")
+            detail = raw_detail or "login rejected"
             rsp_code = err_obj.get("rspCode")
             is_auth_err = rsp_code == -7 or any(
-                word in detail.lower()
+                word in raw_detail.lower()
                 for word in ("login", "password", "user", "auth", "credential")
             )
             if is_auth_err:
@@ -212,7 +213,9 @@ def discover_reolink_cameras(
             _as_dict(_as_dict(by_cmd.get("GetNetPort")).get("value")).get("NetPort")
         )
         rtsp_port = int(net_port.get("rtspPort") or 554)
-        rtsp_enabled = bool(net_port.get("rtspEnable", 1))
+        rtsp_enabled = (
+            True if net_port.get("rtspEnable") is None else bool(net_port["rtspEnable"])
+        )
 
         ch_val = _as_dict(_as_dict(by_cmd.get("GetChannelstatus")).get("value"))
         # Reolink NVRs return the channel list under "status" (some docs use "channelStatus").
@@ -264,7 +267,7 @@ def discover_reolink_cameras(
 
         # Batch-fetch encoding info (codec, resolution, fps) and OSD names for online channels.
         online_ids = [
-            int(ch.get("channel", idx))
+            int(ch["channel"] if ch.get("channel") is not None else idx)
             for idx, ch in enumerate(raw_channels)
             if ch.get("online", 1)
         ]
@@ -319,7 +322,7 @@ def discover_reolink_cameras(
 
         channels: list[ReolinkChannel] = []
         for idx, raw_ch in enumerate(raw_channels):
-            ch_id = int(raw_ch.get("channel", idx))
+            ch_id = int(raw_ch["channel"] if raw_ch.get("channel") is not None else idx)
             online = bool(raw_ch.get("online", 0))
             raw_name = str(raw_ch.get("name") or "").strip()
             model = str(raw_ch.get("typeInfo") or "").strip()

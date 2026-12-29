@@ -111,6 +111,9 @@ def _redact_source(source: CameraSource) -> str:
     if "@" in authority:
         _, host_part = authority.rsplit("@", 1)
         authority = f"***@{host_part}"
+    if not tail and "?" in authority:
+        authority, q_rest = authority.split("?", 1)
+        tail = f"?{q_rest}"
     if "?" in tail:
         path_part, q_and_frag = tail.split("?", 1)
         if "#" in q_and_frag:
@@ -843,8 +846,9 @@ class _CameraSession:
                 self._want_recording = False
         return self.state()
 
-    def _history_luma(self) -> tuple[list[np.ndarray], float] | None:
+    def _history_luma(self) -> tuple[list[np.ndarray], float, int] | None:
         with self._lock:
+            snap_version = self._config_version
             frames = list(self._history)
             times = list(self._history_times)
             region = self._config.region
@@ -875,9 +879,11 @@ class _CameraSession:
                 if float(bg.mean()) > 1.0:
                     rgb = cancel_background_exposure(rgb, bg)
                 pulse = pos_pulse_signal(rgb, fps_s)
-                return [
-                    np.array([[float(val)]], dtype=np.float32) for val in pulse
-                ], fps_s
+                return (
+                    [np.array([[float(val)]], dtype=np.float32) for val in pulse],
+                    fps_s,
+                    snap_version,
+                )
         if len(frames) < 10 or len(times) < 2:
             return None
         elapsed = times[-1] - times[0]
@@ -918,13 +924,13 @@ class _CameraSession:
             while max(luma.shape) > 64:
                 luma = cv2.pyrDown(luma)
             small.append(luma)
-        return small, fps
+        return small, fps, snap_version
 
     def detect_frequencies(self) -> list[dict[str, float]]:
         data = self._history_luma()
         if data is None:
             return []
-        small, fps = data
+        small, fps, _ = data
         found = _detect_peaks(small, fps, min_freq=0.15, top=5)
         return [
             {"hz": hz, "bpm": hz * 60, "strength": strength} for hz, strength in found
@@ -939,10 +945,11 @@ class _CameraSession:
         if data is None or len(data[0]) < 20:
             return
         self._last_spec_time = now
-        small, fps = data
+        small, fps, start_version = data
         nyquist = fps / 2
         with self._lock:
-            start_version = self._config_version
+            if self._config_version != start_version:
+                return
             active_max = max(hi for _, hi in self._config.active_bands())
             auto_tune = self._config.auto_tune
             auto_lo, auto_hi = self._config.auto_range
@@ -981,7 +988,8 @@ class _CameraSession:
                 f_hi=min(1.25, max(auto_lo + 0.1, search_hi)),
             )
             with self._lock:
-                self._breathing_spot_locked = spot is not None
+                if self._config_version == start_version and self._config.baby_track:
+                    self._breathing_spot_locked = spot is not None
         if len(freqs) < 4:
             return
 
@@ -1052,7 +1060,7 @@ class _CameraSession:
             vitals_on = self._config.vitals
 
         if vitals_on and not motion_artifact:
-            self._update_breath_spectrum()
+            self._update_breath_spectrum(start_version)
 
         with self._lock:
             # Discard stale auto-tune output if user changed config concurrently.
@@ -1125,9 +1133,11 @@ class _CameraSession:
                     self._locked_peaks = []
                     self._weak_ticks = 0
 
-    def _update_breath_spectrum(self) -> None:
+    def _update_breath_spectrum(self, start_version: int) -> None:
         """Estimate simultaneous breathing rate from chest/body motion outside the face."""
         with self._lock:
+            if self._config_version != start_version or not self._config.vitals:
+                return
             frames = list(self._history)
             times = list(self._history_times)
             fmask_small = self._latest_face_mask_small
@@ -1169,6 +1179,8 @@ class _CameraSession:
         hz, pwr, _ = ranked[0]
         snr = pwr / max(noise_med, 1e-12)
         with self._lock:
+            if self._config_version != start_version or not self._config.vitals:
+                return
             self._breath_snr = snr
             if snr >= 2.2:
                 self._breath_hz = (
@@ -1531,7 +1543,11 @@ class _CameraSession:
                 if target_cam != active_camera or self._capture is None:
                     self._close_recorder()
                     with self._lock:
-                        if self._want_recording and target_cam != active_camera:
+                        if (
+                            self._want_recording
+                            and active_camera is not None
+                            and target_cam != active_camera
+                        ):
                             self._want_recording = False
                     if self._switch_camera(target_cam):
                         active_camera = target_cam
@@ -2012,10 +2028,14 @@ def _is_local_origin(origin: str | None, port: int) -> bool:
     if not origin:
         return True
     parsed = urlparse(origin)
+    try:
+        origin_port = parsed.port if parsed.port is not None else 80
+    except ValueError:
+        return False
     return (
         parsed.scheme == "http"
         and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
-        and parsed.port == port
+        and origin_port == port
     )
 
 

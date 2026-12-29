@@ -632,6 +632,16 @@ def test_redact_source_handles_invalid_ports_special_passwords_and_query_secrets
         )
         == "http://192.168.1.10/flv?port=1935&user=***&password=***&token=***"
     )
+    assert (
+        _redact_source("http://192.168.1.10?user=admin&password=secret&token=abc")
+        == "http://192.168.1.10?user=***&password=***&token=***"
+    )
+
+    from eulerian_magnification.camera import _is_local_origin
+
+    assert _is_local_origin("http://127.0.0.1", 80) is True
+    assert _is_local_origin("http://localhost:8080", 8080) is True
+    assert _is_local_origin("http://127.0.0.1:99999", 8080) is False
 
 
 def test_security_headers_and_live_mode_state_invariants(monkeypatch):

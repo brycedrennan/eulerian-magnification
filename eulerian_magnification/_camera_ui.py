@@ -1703,7 +1703,10 @@ function bindControls() {
   });
   $("stab-btn").addEventListener("click", () => state && updateConfig({ stabilize: !state.stabilize }, true));
   $("pause-btn").addEventListener("click", () => state && updateConfig({ paused: !state.paused }, true));
-  $("clear-roi-btn").addEventListener("click", () => updateConfig({ region: null }, true));
+  $("clear-roi-btn").addEventListener("click", () => {
+    const patch = state && state.baby_track ? { region: null, zoom_roi: false } : { region: null };
+    updateConfig(patch, true);
+  });
 
   $("levels").addEventListener("input", () => {
     const v = parseInt($("levels").value, 10);
@@ -1950,7 +1953,8 @@ function bindRoiDrag() {
     specSeq = 0;
     waveSamples = [];
     waveSeq = 0;
-    updateConfig({ region: null }, true);
+    const patch = state && state.baby_track ? { region: null, zoom_roi: false } : { region: null };
+    updateConfig(patch, true);
   });
   window.addEventListener("resize", () => {
     if (state) {
