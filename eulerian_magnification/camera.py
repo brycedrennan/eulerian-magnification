@@ -57,7 +57,11 @@ _PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
     "pulse": (0.65, 3.0),
     "breathing": (0.15, 0.8),
     "baby-breathing": (0.3, 3.5),
+    "vibration": (0.5, 10.0),
+    "vitals": (0.65, 2.8),
 }
+
+_BREATH_BAND: tuple[float, float] = (0.14, 0.58)
 
 
 @dataclass
@@ -74,6 +78,10 @@ class _LiveConfig:
     order: int = 1
     stabilize: bool = False
     side_by_side: bool = False
+    xray: bool = False
+    split_pos: float | None = None
+    vitals: bool = False
+    active_preset: str | None = None
     region: tuple[int, int, int, int] | None = None
     face_mask: bool = False
     skin_only: bool = True
@@ -162,6 +170,10 @@ class _CameraSession:
         self._hotspot_map: np.ndarray | None = None
         self._motion_artifact = False
         self._motion_hold_until = -1e9
+        self._breath_hz: float | None = None
+        self._breath_snr: float = 0.0
+        self._xray_energy: np.ndarray | None = None
+        self._xray_peak: float = 12.0
 
         # Live spectrogram, waveform, & auto-tuning state.
         self._spec_seq = 0
@@ -230,6 +242,10 @@ class _CameraSession:
                 "order": c.order,
                 "stabilize": c.stabilize,
                 "side_by_side": c.side_by_side,
+                "xray": c.xray,
+                "split_pos": round(c.split_pos, 3) if c.split_pos is not None else None,
+                "vitals": c.vitals,
+                "active_preset": c.active_preset,
                 "region": list(c.region) if c.region is not None else None,
                 "face_mask": c.face_mask,
                 "skin_only": c.skin_only,
@@ -243,6 +259,10 @@ class _CameraSession:
                 if self._locked_hz is not None
                 else None,
                 "locked_peaks": [round(hz, 3) for hz in self._locked_peaks],
+                "breath_hz": round(self._breath_hz, 3)
+                if self._breath_hz is not None
+                else None,
+                "breath_snr": round(self._breath_snr, 1),
                 "snr": round(self._snr, 1),
                 "motion_artifact": self._motion_artifact,
                 "peaks": list(self._peaks),
@@ -283,6 +303,10 @@ class _CameraSession:
                 if self._locked_hz is not None
                 else None,
                 "locked_peaks": [round(hz, 3) for hz in self._locked_peaks],
+                "breath_hz": round(self._breath_hz, 3)
+                if self._breath_hz is not None
+                else None,
+                "vitals": self._config.vitals,
                 "snr": round(self._snr, 1),
                 "band": [self._config.freq[0], self._config.freq[1]],
                 "bands": [[lo, hi] for lo, hi in active],
@@ -400,7 +424,30 @@ class _CameraSession:
             new_skin_only = bool(patch.get("skin_only", c.skin_only))
             new_face_overlay = bool(patch.get("face_overlay", c.face_overlay))
             new_track_motion = bool(patch.get("track_motion", c.track_motion))
-            face_changed = new_face_mask != c.face_mask or new_skin_only != c.skin_only
+            new_vitals = bool(patch.get("vitals", c.vitals))
+            if "mode" in patch and patch["mode"] != "color" and "vitals" not in patch:
+                new_vitals = False
+            new_xray = bool(patch.get("xray", c.xray))
+            new_side = bool(patch.get("side_by_side", c.side_by_side))
+            new_split = c.split_pos
+            if "split_pos" in patch:
+                raw_split = patch["split_pos"]
+                if raw_split is None:
+                    new_split = None
+                else:
+                    sval = float(raw_split)
+                    if not 0.05 <= sval <= 0.95:
+                        raise ValueError("split_pos must be between 0.05 and 0.95")
+                    new_split = sval
+                    new_side = False
+            elif new_side:
+                new_split = None
+
+            face_changed = (
+                new_face_mask != c.face_mask
+                or new_skin_only != c.skin_only
+                or new_vitals != c.vitals
+            )
 
             c.mode = new_mode
             c.freq = new_freq
@@ -414,7 +461,14 @@ class _CameraSession:
             c.sigma = new_sigma
             c.order = new_order
             c.stabilize = bool(patch.get("stabilize", c.stabilize))
-            c.side_by_side = bool(patch.get("side_by_side", c.side_by_side))
+            c.side_by_side = new_side
+            c.xray = new_xray
+            c.split_pos = new_split
+            c.vitals = new_vitals
+            if "active_preset" in patch:
+                c.active_preset = patch["active_preset"]
+            elif manual_freq or "mode" in patch:
+                c.active_preset = None
             c.region = None if new_face_mask else new_region
             c.face_mask = new_face_mask
             c.skin_only = new_skin_only
@@ -428,6 +482,9 @@ class _CameraSession:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
                 self._skin_rgb_series.clear()
+            if not new_vitals:
+                self._breath_hz = None
+                self._breath_snr = 0.0
             if not new_auto or region_changed or face_changed:
                 self._locked_hz = None
                 self._locked_peaks = []
@@ -443,26 +500,58 @@ class _CameraSession:
         return self.state()
 
     def apply_preset(self, name: str) -> dict[str, Any]:
-        if name not in PRESETS:
+        extra: dict[str, dict[str, Any]] = {
+            "vibration": {
+                "mode": "motion",
+                "freq": [0.8, 8.0],
+                "amplification": 25.0,
+                "face_mask": False,
+                "vitals": False,
+            },
+            "vitals": {
+                "mode": "color",
+                "freq": [0.8, 2.2],
+                "amplification": 50.0,
+                "face_mask": True,
+                "skin_only": True,
+                "track_motion": True,
+                "vitals": True,
+            },
+        }
+        if name not in PRESETS and name not in extra:
             raise ValueError(f"unknown preset {name!r}")
-        cfg = PRESETS[name]
         with self._lock:
             keep_auto = self._config.auto_tune
             self._locked_hz = None
             self._locked_peaks = []
             self._candidate_peaks = []
             self._candidate_hits = 0
-        patch: dict[str, Any] = {
+            self._breath_hz = None
+            self._breath_snr = 0.0
+        if name in extra:
+            patch: dict[str, Any] = {
+                **extra[name],
+                "auto_tune": keep_auto,
+                "auto_range": list(_PRESET_SEARCH_RANGES[name]),
+                "active_preset": name,
+            }
+            return self.update_config(patch)
+        cfg = PRESETS[name]
+        patch = {
             "mode": cfg["mode"],
             "freq": list(cfg["freq"]),
             "amplification": cfg["amplification"],
             "auto_tune": keep_auto,
             "auto_range": list(_PRESET_SEARCH_RANGES.get(name, (0.15, 6.0))),
+            "vitals": False,
+            "active_preset": name,
         }
         if name == "pulse":
             patch["face_mask"] = True
             patch["skin_only"] = True
             patch["track_motion"] = True
+        else:
+            patch["face_mask"] = False
         return self.update_config(patch)
 
     def set_recording(self, enabled: bool) -> dict[str, Any]:
@@ -642,7 +731,12 @@ class _CameraSession:
             self._peaks = top_peaks
             self._snr = snr
             self._hotspot_map = hotspot
+            vitals_on = self._config.vitals
 
+        if vitals_on and not motion_artifact:
+            self._update_breath_spectrum()
+
+        with self._lock:
             # Freeze frequency re-locking during large scene/head motion spikes.
             if not auto_tune or not in_range or motion_artifact:
                 return
@@ -707,6 +801,86 @@ class _CameraSession:
                     self._locked_peaks = []
                     self._weak_ticks = 0
 
+    def _update_breath_spectrum(self) -> None:
+        """Estimate simultaneous breathing rate from chest/body motion outside the face."""
+        with self._lock:
+            frames = list(self._history)
+            times = list(self._history_times)
+            fmask_small = self._latest_face_mask_small
+        if len(frames) < 25 or len(times) < 2:
+            return
+        elapsed = times[-1] - times[0]
+        if elapsed <= 0:
+            return
+        fps = (len(times) - 1) / elapsed
+        body_weight: np.ndarray | None = None
+        if fmask_small is not None and fmask_small.shape == frames[-1].shape:
+            body = 1.0 - fmask_small
+            if float(body.mean()) > 0.25:
+                body_weight = body
+        small: list[np.ndarray] = []
+        for gray in frames:
+            luma = gray.astype(np.float32)
+            if body_weight is not None:
+                luma = luma * body_weight
+            while max(luma.shape) > 64:
+                luma = cv2.pyrDown(luma)
+            small.append(luma)
+        freqs, power, _ = hotspot_power_spectrum(small, fps, *_BREATH_BAND)
+        if len(freqs) < 4:
+            return
+        usable = power[2:]
+        pos = usable[usable > 0]
+        noise_med = float(np.median(pos)) if len(pos) else 1.0
+        ranked = harmonic_rank_peaks(
+            freqs, power, _BREATH_BAND[0], _BREATH_BAND[1], noise_med
+        )
+        if not ranked:
+            return
+        hz, pwr, _ = ranked[0]
+        snr = pwr / max(noise_med, 1e-12)
+        with self._lock:
+            self._breath_snr = snr
+            if snr >= 2.2:
+                self._breath_hz = (
+                    hz if self._breath_hz is None else 0.7 * self._breath_hz + 0.3 * hz
+                )
+
+    def _render_xray(self, raw: np.ndarray, magnified: np.ndarray) -> np.ndarray:
+        """Overlay smoothed per-pixel band amplitude as a glowing thermal heatmap."""
+        delta = np.linalg.norm(
+            magnified.astype(np.float32) - raw.astype(np.float32), axis=2
+        )
+        inst = cv2.GaussianBlur(delta, (0, 0), 3.0)
+        if self._xray_energy is None or self._xray_energy.shape != inst.shape:
+            self._xray_energy = inst
+            self._xray_peak = max(12.0, float(np.percentile(inst, 99)))
+        else:
+            self._xray_energy = 0.72 * self._xray_energy + 0.28 * inst
+            p99 = max(12.0, float(np.percentile(self._xray_energy, 99)))
+            self._xray_peak = 0.92 * self._xray_peak + 0.08 * p99
+        norm = np.clip(self._xray_energy / max(self._xray_peak, 1e-3), 0.0, 1.0)
+        heat = cv2.applyColorMap(
+            np.clip(norm * 255.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO
+        )
+        base = (raw.astype(np.float32) * 0.48).astype(np.uint8)
+        alpha = (np.power(norm, 0.85) * 0.85)[..., None].astype(np.float32)
+        return _blend(base, heat, alpha)
+
+    def _sample_breath_signal(
+        self, gray: np.ndarray, fmask_small: np.ndarray | None
+    ) -> float:
+        g = gray.astype(np.float32)
+        if fmask_small is not None and fmask_small.shape == g.shape:
+            body = 1.0 - fmask_small
+            if float(body.mean()) > 0.25:
+                g = g * body
+        total = float(g.sum())
+        if total <= 0:
+            return 0.0
+        yy, xx = np.mgrid[: g.shape[0], : g.shape[1]]
+        return float(((xx + yy) * g).sum() / total)
+
     def next_jpeg(
         self, last_seq: int, timeout: float = 1.0
     ) -> tuple[int, bytes | None]:
@@ -754,7 +928,7 @@ class _CameraSession:
                 cfg.amplification,
                 cfg.mode,
                 stabilize=cfg.stabilize,
-                side_by_side=cfg.side_by_side and not cfg.face_mask,
+                side_by_side=False,
                 region=None if cfg.face_mask else cfg.region,
                 **options,
             )
@@ -876,6 +1050,8 @@ class _CameraSession:
     def _run(self) -> None:
         active_camera = self._config.camera
         mag: Magnifier | None = None
+        breath_mag: Magnifier | None = None
+        breath_wave_filter: Bandpass | None = None
         wave_filters: list[Bandpass] = []
         face_tracker: FaceTracker | None = None
         built_version = -1
@@ -1056,6 +1232,21 @@ class _CameraSession:
                     if version != built_version or mag is None or fps_drifted:
                         mag, warning = self._build_magnifier(cfg, measured_fps)
                         wave_filters = self._build_wave_filters(cfg, measured_fps)
+                        if cfg.vitals and _BREATH_BAND[1] < measured_fps / 2:
+                            breath_mag = Magnifier(
+                                measured_fps,
+                                _BREATH_BAND,
+                                18.0,
+                                "motion",
+                                sigma=3.0,
+                                noise_floor=0.015 if cfg.denoise else 0.0,
+                            )
+                            breath_wave_filter = Bandpass(
+                                measured_fps, _BREATH_BAND[0], _BREATH_BAND[1], 1
+                            )
+                        else:
+                            breath_mag = None
+                            breath_wave_filter = None
                         built_version = version
                         built_fps = measured_fps
                         with self._lock:
@@ -1064,9 +1255,40 @@ class _CameraSession:
                         raw_sig = self._sample_signal(
                             frame, gray, cfg, fmask, measured_fps
                         )
-                        if raw_sig is not None:
+                        vals: list[float] | None = None
+                        if cfg.vitals:
+                            p_val = (
+                                round(
+                                    float(
+                                        wave_filters[0](
+                                            np.array([raw_sig], dtype=np.float32)
+                                        )[0]
+                                    ),
+                                    4,
+                                )
+                                if raw_sig is not None
+                                else 0.0
+                            )
+                            b_raw = self._sample_breath_signal(
+                                gray, self._latest_face_mask_small
+                            )
+                            b_val = (
+                                round(
+                                    float(
+                                        breath_wave_filter(
+                                            np.array([b_raw], dtype=np.float32)
+                                        )[0]
+                                    ),
+                                    4,
+                                )
+                                if breath_wave_filter is not None
+                                else 0.0
+                            )
+                            vals = [p_val, b_val]
+                        elif raw_sig is not None:
                             sample = np.array([raw_sig], dtype=np.float32)
                             vals = [round(float(f(sample)[0]), 4) for f in wave_filters]
+                        if vals is not None:
                             with self._lock:
                                 self._wave_seq += 1
                                 self._wave_samples.append(
@@ -1090,12 +1312,29 @@ class _CameraSession:
                             with self._lock:
                                 self._warning = str(error)
                             out = frame
-                        if cfg.face_mask and fmask is not None:
+                        if cfg.vitals and breath_mag is not None:
+                            try:
+                                breath_out = breath_mag(feed)
+                            except ValueError:
+                                breath_out = frame
+                            out = (
+                                _blend(breath_out, out, fmask[..., None])
+                                if fmask is not None
+                                else out
+                            )
+                        elif cfg.face_mask and fmask is not None:
                             out = _blend(frame, out, fmask[..., None])
-                            if cfg.face_overlay:
-                                out = draw_face_overlay(out, fmask)
-                            if cfg.side_by_side:
-                                out = np.hstack([frame, out])
+                        if cfg.xray:
+                            out = self._render_xray(frame, out)
+                        else:
+                            self._xray_energy = None
+                        if cfg.face_mask and fmask is not None and cfg.face_overlay:
+                            out = draw_face_overlay(out, fmask)
+                        if cfg.split_pos is not None and not cfg.side_by_side:
+                            sx = max(1, min(w - 1, round(w * cfg.split_pos)))
+                            out = np.hstack([frame[:, :sx], out[:, sx:]])
+                        elif cfg.side_by_side:
+                            out = np.hstack([frame, out])
                     elif cfg.side_by_side:
                         out = np.hstack([frame, frame])
 

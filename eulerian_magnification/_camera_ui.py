@@ -8,14 +8,16 @@ HTML = """<!doctype html>
 <title>Eulerian Magnification — Live</title>
 <style>
   :root {
-    --bg: #0c0e12;
-    --panel: #151922;
-    --panel-2: #1d2330;
-    --border: #2a3244;
-    --text: #e6ebf5;
+    --bg: #0b0d12;
+    --panel: #141821;
+    --panel-2: #1c2230;
+    --border: #283144;
+    --text: #e8edf7;
     --muted: #8b95ab;
     --accent: #38bdf8;
     --accent-dim: rgba(56, 189, 248, 0.16);
+    --pulse: #fb7185;
+    --breath: #34d399;
     --danger: #f43f5e;
     --warn: #f59e0b;
     --ok: #22c55e;
@@ -50,22 +52,21 @@ HTML = """<!doctype html>
     color: var(--muted);
   }
   .pill.live { color: var(--ok); border-color: rgba(34,197,94,0.35); }
-  .pill.lock { color: var(--accent); border-color: rgba(56,189,248,0.45); background: var(--accent-dim); }
   .pill.rec { color: #fff; background: var(--danger); border-color: var(--danger); animation: pulse 1.2s infinite; }
   @keyframes pulse { 50% { opacity: 0.65; } }
   .hud { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   main {
     flex: 1;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 330px;
+    grid-template-columns: minmax(0, 1fr) 316px;
     gap: 16px;
-    padding: 16px;
+    padding: 14px 16px 18px;
     max-width: 1520px;
     width: 100%;
     margin: 0 auto;
     align-items: start;
   }
-  @media (max-width: 900px) {
+  @media (max-width: 920px) {
     main { grid-template-columns: 1fr; }
   }
   .stage-wrap {
@@ -90,7 +91,7 @@ HTML = """<!doctype html>
     display: block;
     width: 100%;
     height: auto;
-    max-height: calc(100vh - 430px);
+    max-height: calc(100vh - 380px);
     object-fit: contain;
     pointer-events: none;
   }
@@ -101,6 +102,137 @@ HTML = """<!doctype html>
     pointer-events: none;
     display: none;
   }
+  /* Hero live readout HUD */
+  .hero-hud {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(11, 13, 18, 0.72);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 148px;
+  }
+  .hero-metrics {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+  }
+  .hero-metric {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .hero-val {
+    font: 700 32px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+    color: #fff;
+  }
+  .hero-val.pulse { color: var(--pulse); }
+  .hero-val.breath { color: var(--breath); }
+  .hero-unit {
+    font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .beat-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--accent);
+    align-self: center;
+    opacity: 0.45;
+    transform: scale(0.88);
+    transition: transform 0.12s ease-out, opacity 0.12s ease-out, box-shadow 0.12s ease-out;
+  }
+  .beat-dot.pulse { background: var(--pulse); }
+  .beat-dot.breath { background: var(--breath); }
+  .beat-dot.flash {
+    opacity: 1;
+    transform: scale(1.38);
+    box-shadow: 0 0 12px currentColor;
+  }
+  .hero-sub {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted);
+  }
+  .hero-sub.warn { color: #fbbf24; }
+  .hero-sub.ok { color: #86efac; }
+  .snr-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 10px;
+  }
+  .snr-bars span {
+    width: 3px;
+    border-radius: 1px;
+    background: rgba(139, 149, 171, 0.28);
+  }
+  .snr-bars span:nth-child(1) { height: 4px; }
+  .snr-bars span:nth-child(2) { height: 7px; }
+  .snr-bars span:nth-child(3) { height: 10px; }
+  .snr-bars.s1 span:nth-child(1) { background: var(--warn); }
+  .snr-bars.s2 span:nth-child(1), .snr-bars.s2 span:nth-child(2) { background: var(--warn); }
+  .snr-bars.s3 span { background: var(--ok); }
+  /* Draggable split-screen wipe curtain */
+  .split-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 2px;
+    background: rgba(255, 255, 255, 0.9);
+    box-shadow: 0 0 8px rgba(0, 0, 0, 0.8);
+    display: none;
+    pointer-events: none;
+    z-index: 5;
+  }
+  .split-handle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: rgba(15, 19, 28, 0.9);
+    border: 2px solid #fff;
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    letter-spacing: -1px;
+    cursor: ew-resize;
+    pointer-events: auto;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+  }
+  .split-tag {
+    position: absolute;
+    bottom: 10px;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: rgba(11, 13, 18, 0.72);
+    font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.08em;
+    color: #e2e8f0;
+    pointer-events: none;
+    display: none;
+    z-index: 4;
+  }
+  .split-tag.left { left: 10px; }
+  .split-tag.right { right: 10px; }
   .banner {
     display: none;
     padding: 8px 12px;
@@ -144,14 +276,14 @@ HTML = """<!doctype html>
   #wave {
     display: block;
     width: 100%;
-    height: 112px;
+    height: 118px;
     border-radius: 6px;
     background: #07080d;
     border: 1px solid var(--border);
   }
   .wave-legend {
     display: flex;
-    gap: 10px;
+    gap: 12px;
     flex-wrap: wrap;
     font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
     color: var(--muted);
@@ -161,7 +293,7 @@ HTML = """<!doctype html>
   #spec {
     display: block;
     width: 100%;
-    height: 144px;
+    height: 132px;
     border-radius: 6px;
     background: #07080d;
     border: 1px solid var(--border);
@@ -204,6 +336,21 @@ HTML = """<!doctype html>
     color: var(--muted);
     margin: 0 0 6px 0;
   }
+  .mode-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .mode-btn {
+    padding: 8px 10px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .mode-btn strong { font-size: 13px; font-weight: 600; }
+  .mode-btn small { font-size: 11px; color: var(--muted); }
+  .mode-btn.active small { color: rgba(255, 255, 255, 0.78); }
   .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
   button {
     font: inherit;
@@ -241,7 +388,7 @@ HTML = """<!doctype html>
     font-size: 13px;
   }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
-  .slider-row { display: grid; grid-template-columns: 1fr 68px; gap: 8px; align-items: center; }
+  .slider-row { display: grid; grid-template-columns: 1fr 64px; gap: 8px; align-items: center; }
   input[type="range"] { width: 100%; accent-color: var(--accent); }
   input[type="number"] {
     width: 100%;
@@ -261,10 +408,12 @@ HTML = """<!doctype html>
   summary {
     cursor: pointer;
     font-size: 12px;
+    font-weight: 500;
     color: var(--muted);
     user-select: none;
   }
-  .adv { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+  summary:hover { color: var(--text); }
+  .adv { display: flex; flex-direction: column; gap: 11px; margin-top: 12px; }
   .overlay-closed {
     position: fixed;
     inset: 0;
@@ -284,7 +433,6 @@ HTML = """<!doctype html>
     <span>Eulerian Magnification</span>
     <span class="pill live" id="fps-pill">-- fps</span>
     <span class="pill" id="band-pill">--</span>
-    <span class="pill lock" id="lock-pill" style="display:none"></span>
     <span class="pill rec" id="rec-pill" style="display:none">REC</span>
   </div>
   <div class="hud">
@@ -304,17 +452,39 @@ HTML = """<!doctype html>
     <div id="banner" class="banner"></div>
     <div id="stage" class="stage">
       <img id="feed" src="/stream" alt="Live camera stream" draggable="false">
+      <div id="hero-hud" class="hero-hud">
+        <div id="hero-metrics" class="hero-metrics">
+          <div class="hero-metric">
+            <span id="beat-dot" class="beat-dot"></span>
+            <span id="hero-val" class="hero-val">--</span>
+            <span id="hero-unit" class="hero-unit">Hz</span>
+          </div>
+          <div id="hero-metric-2" class="hero-metric" style="display:none">
+            <span id="hero-val-2" class="hero-val breath">--</span>
+            <span class="hero-unit">br/min</span>
+          </div>
+        </div>
+        <div id="hero-sub" class="hero-sub">
+          <span id="snr-bars" class="snr-bars"><span></span><span></span><span></span></span>
+          <span id="hero-coach">Collecting signal…</span>
+        </div>
+      </div>
+      <div id="split-line" class="split-line">
+        <div id="split-handle" class="split-handle" title="Drag to compare raw vs magnified">◀▶</div>
+      </div>
+      <span id="split-tag-left" class="split-tag left">RAW</span>
+      <span id="split-tag-right" class="split-tag right">MAGNIFIED</span>
       <div id="roi-box" class="roi-box"></div>
       <div id="roi-box-2" class="roi-box"></div>
     </div>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
-      <span>Keys: Space pause · F face/skin · T flow track · S side-by-side · A auto-tune · D denoise · R record</span>
+      <span>Keys: Space pause · X x-ray · W wipe · F face · T flow · A auto · R rec</span>
     </div>
 
     <div class="spec-card">
       <div class="spec-head">
-        <span class="spec-title">Signal over time (filtered bands)</span>
+        <span class="spec-title" id="wave-title">Signal over time</span>
         <div id="wave-legend" class="wave-legend"></div>
       </div>
       <canvas id="wave"></canvas>
@@ -323,7 +493,7 @@ HTML = """<!doctype html>
     <div class="spec-card">
       <div class="spec-head">
         <span class="spec-title">Live Spectrogram (click or drag to pick band)</span>
-        <span class="mono" id="spec-status">collecting window...</span>
+        <span class="mono" id="spec-status">collecting window…</span>
       </div>
       <canvas id="spec"></canvas>
       <div id="peaks" class="peak-strip">
@@ -334,57 +504,25 @@ HTML = """<!doctype html>
 
   <aside class="panel">
     <div>
-      <div class="section-title">Presets</div>
-      <div class="btn-row" id="presets">
-        <button data-preset="pulse">Pulse</button>
-        <button data-preset="breathing">Breathing</button>
-        <button data-preset="baby-breathing">Baby</button>
-      </div>
-    </div>
-
-    <div>
       <div class="section-title">Mode</div>
-      <div class="segmented">
-        <button id="mode-motion" data-mode="motion">Motion</button>
-        <button id="mode-color" data-mode="color">Color</button>
+      <div class="mode-grid" id="presets">
+        <button class="mode-btn" data-preset="pulse"><strong>Pulse</strong><small>Face color + flow</small></button>
+        <button class="mode-btn" data-preset="breathing"><strong>Breathing</strong><small>Chest motion</small></button>
+        <button class="mode-btn" data-preset="vibration"><strong>Vibration</strong><small>0.8–8 Hz motion</small></button>
+        <button class="mode-btn" data-preset="vitals"><strong>Vitals</strong><small>Pulse + breath</small></button>
+      </div>
+      <div class="btn-row" style="margin-top:6px">
+        <button data-preset="baby-breathing" style="font-size:12px;padding:4px 9px">Baby breathing</button>
       </div>
     </div>
 
     <div>
-      <div class="section-title">Smart processing</div>
+      <div class="section-title">View</div>
       <div class="toggles">
-        <button id="auto-btn" class="toggle-btn">Auto-tune Hz</button>
-        <button id="denoise-btn" class="toggle-btn">Denoise</button>
-      </div>
-      <div class="field" style="margin-top:8px">
-        <div class="field-head"><span>Max honed frequencies</span><span class="mono" id="max-bands-val"></span></div>
-        <div class="btn-row" id="max-bands-btns">
-          <button data-max-bands="1">1</button>
-          <button data-max-bands="2">2</button>
-          <button data-max-bands="3">3</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="field">
-      <div class="field-head">
-        <span>Low frequency (Hz)</span>
-        <span class="mono" id="low-bpm"></span>
-      </div>
-      <div class="slider-row">
-        <input id="freq-min" type="range" min="0.05" max="14" step="0.05">
-        <input id="freq-min-num" type="number" min="0.05" max="14" step="0.05">
-      </div>
-    </div>
-
-    <div class="field">
-      <div class="field-head">
-        <span>High frequency (Hz)</span>
-        <span class="mono" id="high-bpm"></span>
-      </div>
-      <div class="slider-row">
-        <input id="freq-max" type="range" min="0.1" max="14.5" step="0.05">
-        <input id="freq-max-num" type="number" min="0.1" max="14.5" step="0.05">
+        <button id="xray-btn" class="toggle-btn" title="Glow per-pixel rhythm energy">X-Ray</button>
+        <button id="split-btn" class="toggle-btn" title="Draggable before/after wipe">Split wipe</button>
+        <button id="side-btn" class="toggle-btn">Side-by-side</button>
+        <button id="pause-btn" class="toggle-btn">Pause</button>
       </div>
     </div>
 
@@ -399,48 +537,79 @@ HTML = """<!doctype html>
       </div>
     </div>
 
-    <div class="field" id="motion-levels-row">
-      <div class="field-head">
-        <span>Pyramid depth</span>
-        <span class="mono" id="levels-val"></span>
-      </div>
-      <input id="levels" type="range" min="2" max="7" step="1">
-    </div>
-
-    <div class="field" id="color-level-row">
-      <div class="field-head">
-        <span>Pyramid blur level</span>
-        <span class="mono" id="level-val"></span>
-      </div>
-      <input id="level" type="range" min="0" max="7" step="1">
-    </div>
-
     <div>
-      <div class="section-title">Face &amp; skin tracking</div>
+      <div class="section-title">Tracking &amp; signal</div>
       <div class="toggles">
+        <button id="auto-btn" class="toggle-btn">Auto-tune Hz</button>
+        <button id="denoise-btn" class="toggle-btn">Denoise</button>
         <button id="face-btn" class="toggle-btn">Face mask</button>
-        <button id="skin-btn" class="toggle-btn">Skin only</button>
+        <button id="flow-btn" class="toggle-btn" title="Advect color filter along dense optical flow">Flow track</button>
       </div>
-      <div class="toggles" style="margin-top:6px">
-        <button id="flow-btn" class="toggle-btn" title="Advect color filter along dense optical flow to undo face motion">Flow track</button>
-        <button id="outline-btn" class="toggle-btn">Show outline</button>
-      </div>
-      <div class="mono" id="face-status" style="margin-top:5px"></div>
+      <div class="mono" id="face-status" style="margin-top:6px"></div>
     </div>
 
-    <div>
-      <div class="section-title">View</div>
-      <div class="toggles">
-        <button id="side-btn" class="toggle-btn">Side-by-side</button>
-        <button id="stab-btn" class="toggle-btn">Stabilize</button>
-        <button id="pause-btn" class="toggle-btn">Pause</button>
-        <button id="clear-roi-btn" class="toggle-btn">Clear ROI</button>
-      </div>
-    </div>
-
-    <details>
-      <summary>Advanced</summary>
+    <details id="tune-drawer">
+      <summary>Tune (frequencies, pyramid, resolution)</summary>
       <div class="adv">
+        <div class="segmented">
+          <button id="mode-motion" data-mode="motion">Motion</button>
+          <button id="mode-color" data-mode="color">Color</button>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <span>Low frequency (Hz)</span>
+            <span class="mono" id="low-bpm"></span>
+          </div>
+          <div class="slider-row">
+            <input id="freq-min" type="range" min="0.05" max="14" step="0.05">
+            <input id="freq-min-num" type="number" min="0.05" max="14" step="0.05">
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-head">
+            <span>High frequency (Hz)</span>
+            <span class="mono" id="high-bpm"></span>
+          </div>
+          <div class="slider-row">
+            <input id="freq-max" type="range" min="0.1" max="14.5" step="0.05">
+            <input id="freq-max-num" type="number" min="0.1" max="14.5" step="0.05">
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="field-head"><span>Max honed frequencies</span><span class="mono" id="max-bands-val"></span></div>
+          <div class="btn-row" id="max-bands-btns">
+            <button data-max-bands="1">1</button>
+            <button data-max-bands="2">2</button>
+            <button data-max-bands="3">3</button>
+          </div>
+        </div>
+
+        <div class="field" id="motion-levels-row">
+          <div class="field-head">
+            <span>Pyramid depth</span>
+            <span class="mono" id="levels-val"></span>
+          </div>
+          <input id="levels" type="range" min="2" max="7" step="1">
+        </div>
+
+        <div class="field" id="color-level-row">
+          <div class="field-head">
+            <span>Pyramid blur level</span>
+            <span class="mono" id="level-val"></span>
+          </div>
+          <input id="level" type="range" min="0" max="7" step="1">
+        </div>
+
+        <div class="toggles">
+          <button id="skin-btn" class="toggle-btn">Skin only</button>
+          <button id="outline-btn" class="toggle-btn">Show outline</button>
+          <button id="stab-btn" class="toggle-btn">Stabilize</button>
+          <button id="clear-roi-btn" class="toggle-btn">Clear ROI</button>
+        </div>
+
         <div class="field">
           <div class="field-head"><span>Resolution</span><span class="mono" id="res-val"></span></div>
           <div class="btn-row" id="res-btns">
@@ -450,14 +619,17 @@ HTML = """<!doctype html>
             <button data-width="1280">1280p</button>
           </div>
         </div>
+
         <div class="field" id="color-chroma-row">
           <div class="field-head"><span>Chroma attenuation</span><span class="mono" id="chroma-val"></span></div>
           <input id="chroma" type="range" min="0" max="2" step="0.1">
         </div>
+
         <div class="field" id="motion-sigma-row">
           <div class="field-head"><span>Spatial smoothing (sigma)</span><span class="mono" id="sigma-val"></span></div>
           <input id="sigma" type="range" min="0.5" max="8" step="0.5">
         </div>
+
         <div class="field">
           <div class="field-head"><span>Filter order</span><span class="mono" id="order-val"></span></div>
           <input id="order" type="range" min="1" max="4" step="1">
@@ -473,7 +645,10 @@ HTML = """<!doctype html>
 const $ = (id) => document.getElementById(id);
 let state = null;
 let drag = null;
+let splitDragPos = null;
 let sendTimer = null;
+let lastPeakTime = -1;
+let beatTimer = null;
 
 // Spectrogram and waveform ring state.
 const SPEC_MAX_COLS = 120;
@@ -486,7 +661,7 @@ let waveSamples = [];
 let specRange = [0.15, 8.0];
 let specDrag = null;
 
-// 256-entry inferno-like RGBA palette for crisp waterfall rendering.
+// 256-entry inferno-like RGB palette for waterfall rendering.
 const PALETTE = (() => {
   const stops = [
     [0.0, [7, 8, 16]],
@@ -532,6 +707,76 @@ function showBanner(msg) {
   }
 }
 
+function flashBeat() {
+  const dot = $("beat-dot");
+  dot.classList.add("flash");
+  clearTimeout(beatTimer);
+  beatTimer = setTimeout(() => dot.classList.remove("flash"), 170);
+}
+
+function renderHero(s) {
+  const valEl = $("hero-val");
+  const unitEl = $("hero-unit");
+  const dotEl = $("beat-dot");
+  const m2 = $("hero-metric-2");
+  const val2 = $("hero-val-2");
+  const sub = $("hero-sub");
+  const coach = $("hero-coach");
+  const bars = $("snr-bars");
+
+  const isPulse = s.vitals || s.active_preset === "pulse" || (s.mode === "color" && s.face_mask);
+  const isBreath = !s.vitals && (s.active_preset === "breathing" || s.active_preset === "baby-breathing");
+  const hz = s.locked_hz ?? (s.peaks && s.peaks.length ? s.peaks[0].hz : null);
+
+  valEl.className = "hero-val" + (isPulse ? " pulse" : (isBreath ? " breath" : ""));
+  dotEl.className = "beat-dot" + (dotEl.classList.contains("flash") ? " flash" : "")
+    + (isPulse ? " pulse" : (isBreath ? " breath" : ""));
+
+  if (s.vitals) {
+    valEl.textContent = hz ? `${Math.round(hz * 60)}` : "--";
+    unitEl.textContent = "BPM";
+    m2.style.display = "";
+    val2.textContent = s.breath_hz ? `${Math.round(s.breath_hz * 60)}` : "--";
+  } else {
+    m2.style.display = "none";
+    if (isPulse) {
+      valEl.textContent = hz ? `${Math.round(hz * 60)}` : "--";
+      unitEl.textContent = "BPM";
+    } else if (isBreath) {
+      valEl.textContent = hz ? `${Math.round(hz * 60)}` : "--";
+      unitEl.textContent = "br/min";
+    } else {
+      valEl.textContent = hz ? hz.toFixed(2) : "--";
+      unitEl.textContent = "Hz";
+    }
+  }
+
+  const snr = s.snr || 0;
+  bars.className = "snr-bars" + (snr >= 7 ? " s3" : (snr >= 3.5 ? " s2" : (snr >= 1.8 ? " s1" : "")));
+
+  let text = "";
+  let cls = "hero-sub";
+  if (s.motion_artifact) {
+    text = "Hold still ~2s";
+    cls = "hero-sub warn";
+  } else if (s.face_mask && !s.faces_detected) {
+    text = "Face the camera";
+    cls = "hero-sub warn";
+  } else if (s.warning && s.warning.toLowerCase().includes("dark")) {
+    text = "More light helps";
+    cls = "hero-sub warn";
+  } else if (s.locked_hz) {
+    text = snr >= 7 ? `Locked · SNR ${snr}×` : `Fair lock · SNR ${snr}×`;
+    cls = snr >= 7 ? "hero-sub ok" : "hero-sub";
+  } else if (s.auto_tune) {
+    text = "Locking onto rhythm…";
+  } else {
+    text = `Manual · ${s.freq[0].toFixed(2)}–${s.freq[1].toFixed(2)} Hz`;
+  }
+  sub.className = cls;
+  coach.textContent = text;
+}
+
 function renderPeaks(peaks) {
   const box = $("peaks");
   if (!peaks || !peaks.length) {
@@ -570,19 +815,16 @@ function render(s) {
   state = s;
   const nyq = s.fps ? Math.max(1, +(s.fps / 2 - 0.1).toFixed(2)) : 14.5;
   const bands = s.bands && s.bands.length ? s.bands : [s.freq];
-  $("fps-pill").textContent = s.fps ? `${s.fps.toFixed(1)} fps` : "calibrating...";
-  $("band-pill").textContent = bands.length > 1
-    ? `${s.mode} · ${bands.length} bands · ${s.amplification}×`
-    : `${s.mode} · ${s.freq[0].toFixed(2)}–${s.freq[1].toFixed(2)} Hz · ${s.amplification}×`;
+  $("fps-pill").textContent = s.fps ? `${s.fps.toFixed(1)} fps` : "calibrating…";
+  $("band-pill").textContent = s.vitals
+    ? `vitals · pulse + breath`
+    : (bands.length > 1
+      ? `${s.mode} · ${bands.length} bands · ${s.amplification}×`
+      : `${s.mode} · ${s.freq[0].toFixed(2)}–${s.freq[1].toFixed(2)} Hz · ${s.amplification}×`);
 
-  const lockPill = $("lock-pill");
-  const locked = s.locked_peaks && s.locked_peaks.length ? s.locked_peaks : (s.locked_hz ? [s.locked_hz] : []);
-  if (s.auto_tune && locked.length) {
-    lockPill.style.display = "";
-    lockPill.textContent = "LOCK " + locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ");
-  } else {
-    lockPill.style.display = "none";
-  }
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.preset === s.active_preset);
+  });
 
   $("max-bands-val").textContent = `up to ${s.max_bands}`;
   document.querySelectorAll("[data-max-bands]").forEach((btn) => {
@@ -610,14 +852,18 @@ function render(s) {
   $("skin-btn").classList.toggle("active", s.face_mask && s.skin_only);
   $("flow-btn").classList.toggle("active", s.mode === "color" && s.track_motion);
   $("outline-btn").classList.toggle("active", s.face_mask && s.face_overlay);
-  const parts = [];
-  if (s.face_mask) parts.push(s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "searching for face…");
-  if (s.mode === "color" && s.track_motion) parts.push("optical-flow pixel tracking on");
-  $("face-status").textContent = parts.length ? parts.join(" · ") : "Off";
+  $("xray-btn").classList.toggle("active", s.xray);
+  $("split-btn").classList.toggle("active", s.split_pos !== null);
   $("side-btn").classList.toggle("active", s.side_by_side);
   $("stab-btn").classList.toggle("active", s.stabilize);
   $("pause-btn").classList.toggle("active", s.paused);
   $("pause-btn").textContent = s.paused ? "Resume" : "Pause";
+
+  const parts = [];
+  if (s.face_mask) parts.push(s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "searching for face…");
+  if (s.mode === "color" && s.track_motion) parts.push("POS + flow tracking");
+  if (s.vitals) parts.push("dual pulse + breath");
+  $("face-status").textContent = parts.length ? parts.join(" · ") : "Whole-frame tracking";
 
   $("freq-min").max = nyq;
   $("freq-max").max = nyq;
@@ -662,6 +908,7 @@ function render(s) {
   $("sigma-val").textContent = s.sigma;
   $("order").value = s.order;
   $("order-val").textContent = s.order;
+
   if (s.cameras && s.cameras.length) {
     const sel = $("cam-select");
     const key = s.cameras.map((c) => `${c.index}:${c.name}`).join("|");
@@ -686,21 +933,48 @@ function render(s) {
     if (document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
   }
 
-  $("roi-hint").textContent = s.face_mask
-    ? (s.skin_only ? "Face + adaptive skin mask active (excluding eyes/mouth/background)." : "Face boundary mask active.")
-    : (s.region
-      ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
-      : "Drag on video to magnify one region. Double-click or Esc to clear.");
+  $("roi-hint").textContent = s.split_pos !== null
+    ? "Drag the center handle left/right to wipe between Raw and Magnified."
+    : (s.face_mask
+      ? (s.skin_only ? "Face + adaptive skin mask active (excluding eyes, mouth, background)." : "Face boundary mask active.")
+      : (s.region
+        ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
+        : "Drag on video to magnify one region. Double-click or Esc to clear."));
 
+  const locked = s.locked_peaks && s.locked_peaks.length ? s.locked_peaks : (s.locked_hz ? [s.locked_hz] : []);
   $("spec-status").textContent = locked.length
-    ? `Auto-locked ${locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ")} · SNR ${s.snr}×`
+    ? `Locked ${locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ")} · SNR ${s.snr}×`
     : (s.auto_tune ? `Auto-tuning… SNR ${s.snr}×` : `Manual · ${bands.map(([a, b]) => `${a.toFixed(2)}–${b.toFixed(2)}`).join(", ")} Hz`);
 
+  renderHero(s);
   renderPeaks(s.peaks);
   showBanner(s.warning || s.error || "");
   drawRoiOverlay(drag || s.region);
+  drawSplitOverlay();
   drawWaveform();
   drawSpectrogram();
+}
+
+function drawSplitOverlay() {
+  const line = $("split-line");
+  const tagL = $("split-tag-left");
+  const tagR = $("split-tag-right");
+  const m = imgRect();
+  const pos = splitDragPos !== null ? splitDragPos : (state ? state.split_pos : null);
+  if (pos === null || !m || (state && state.side_by_side)) {
+    line.style.display = "none";
+    tagL.style.display = "none";
+    tagR.style.display = "none";
+    return;
+  }
+  const x = m.ox + pos * m.drawW;
+  line.style.display = "block";
+  line.style.left = `${x}px`;
+  line.style.top = `${m.oy}px`;
+  line.style.height = `${m.drawH}px`;
+  tagL.style.display = "block";
+  tagR.style.display = "block";
+  tagR.textContent = state && state.xray ? "X-RAY" : "MAGNIFIED";
 }
 
 function drawWaveform() {
@@ -718,27 +992,30 @@ function drawWaveform() {
   ctx.fillStyle = "#07080d";
   ctx.fillRect(0, 0, W, H);
 
+  const isVitals = Boolean(state && state.vitals);
   const bands = state && state.bands && state.bands.length ? state.bands : (state ? [state.freq] : []);
   const locked = state && state.locked_peaks ? state.locked_peaks : [];
-  const legend = $("wave-legend");
-  legend.innerHTML = bands.map(([lo, hi], i) => {
-    const color = TRACE_COLORS[i % TRACE_COLORS.length];
-    const peak = locked[i];
-    const label = peak
-      ? `${peak.toFixed(2)} Hz (${Math.round(peak * 60)}/min)`
-      : `${lo.toFixed(2)}–${hi.toFixed(2)} Hz`;
-    return `<span class="wave-key"><span class="wave-swatch" style="background:${color}"></span>${label}</span>`;
-  }).join("");
+  $("wave-title").textContent = isVitals ? "Live Vitals (pulse + breathing)" : "Signal over time (filtered bands)";
 
-  // Subtle horizontal center line & vertical 1-second grid.
-  const padY = Math.round(12 * dpr);
-  const midY = H / 2;
-  ctx.strokeStyle = "rgba(139, 149, 171, 0.22)";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, midY);
-  ctx.lineTo(W, midY);
-  ctx.stroke();
+  const legend = $("wave-legend");
+  if (isVitals) {
+    const pTxt = state.locked_hz ? `Pulse ${Math.round(state.locked_hz * 60)} BPM` : "Pulse";
+    const bTxt = state.breath_hz ? `Breathing ${Math.round(state.breath_hz * 60)} br/min` : "Breathing";
+    legend.innerHTML =
+      `<span class="wave-key"><span class="wave-swatch" style="background:#fb7185"></span>${pTxt}</span>` +
+      `<span class="wave-key"><span class="wave-swatch" style="background:#34d399"></span>${bTxt}</span>`;
+  } else {
+    legend.innerHTML = bands.map(([lo, hi], i) => {
+      const color = (state && state.mode === "color" && state.face_mask && i === 0)
+        ? "#fb7185"
+        : TRACE_COLORS[i % TRACE_COLORS.length];
+      const peak = locked[i];
+      const label = peak
+        ? `${peak.toFixed(2)} Hz (${Math.round(peak * 60)}/min)`
+        : `${lo.toFixed(2)}–${hi.toFixed(2)} Hz`;
+      return `<span class="wave-key"><span class="wave-swatch" style="background:${color}"></span>${label}</span>`;
+    }).join("");
+  }
 
   if (waveSamples.length < 2) return;
   const tEnd = waveSamples[waveSamples.length - 1].t;
@@ -746,8 +1023,10 @@ function drawWaveform() {
   const tStart = tEnd - windowSec;
   const tToX = (t) => ((t - tStart) / windowSec) * W;
 
+  // Vertical 2-second grid.
   ctx.strokeStyle = "rgba(139, 149, 171, 0.12)";
   ctx.fillStyle = "#6b7280";
+  ctx.lineWidth = 1;
   ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textBaseline = "bottom";
   ctx.textAlign = "left";
@@ -760,40 +1039,76 @@ function drawWaveform() {
     ctx.fillText(`-${Math.max(0, Math.round(tEnd - sec))}s`, x + 3 * dpr, H - 2 * dpr);
   }
 
-  const numTraces = Math.max(1, ...waveSamples.slice(-10).map((s) => s.v.length));
+  const numTraces = isVitals ? 2 : Math.max(1, ...waveSamples.slice(-10).map((s) => s.v.length));
+  if (isVitals) {
+    // Lane divider between pulse (top) and breathing (bottom).
+    ctx.strokeStyle = "rgba(139, 149, 171, 0.25)";
+    ctx.beginPath();
+    ctx.moveTo(0, H / 2);
+    ctx.lineTo(W, H / 2);
+    ctx.stroke();
+  } else {
+    ctx.strokeStyle = "rgba(139, 149, 171, 0.2)";
+    ctx.beginPath();
+    ctx.moveTo(0, H / 2);
+    ctx.lineTo(W, H / 2);
+    ctx.stroke();
+  }
+
   for (let ch = 0; ch < numTraces; ch++) {
     const pts = [];
-    let peakAbs = 1e-6;
+    let cleanPeak = 0;
+    let anyPeak = 1e-6;
     for (const s of waveSamples) {
       if (s.t < tStart || ch >= s.v.length) continue;
       const val = s.v[ch];
-      if (Math.abs(val) > peakAbs) peakAbs = Math.abs(val);
-      pts.push([tToX(s.t), val]);
+      const artifact = Boolean(s.m);
+      if (Math.abs(val) > anyPeak) anyPeak = Math.abs(val);
+      if (!artifact && Math.abs(val) > cleanPeak) cleanPeak = Math.abs(val);
+      pts.push([tToX(s.t), val, artifact, s.t]);
     }
     if (pts.length < 2) continue;
-    const scale = (H / 2 - padY) / peakAbs;
-    const color = TRACE_COLORS[ch % TRACE_COLORS.length];
 
-    ctx.strokeStyle = color;
+    const peakAbs = cleanPeak > 1e-6 ? cleanPeak : anyPeak;
+    const laneTop = isVitals ? (ch === 0 ? 0 : H / 2) : 0;
+    const laneH = isVitals ? H / 2 : H;
+    const padY = Math.round((isVitals ? 8 : 12) * dpr);
+    const midY = laneTop + laneH / 2;
+    const scale = (laneH / 2 - padY) / peakAbs;
+    const color = isVitals
+      ? (ch === 0 ? "#fb7185" : "#34d399")
+      : ((state && state.mode === "color" && state.face_mask && ch === 0)
+        ? "#fb7185"
+        : TRACE_COLORS[ch % TRACE_COLORS.length]);
+
     ctx.lineWidth = Math.max(1.5, 1.8 * dpr);
     ctx.lineJoin = "round";
-    ctx.beginPath();
-    for (let i = 0; i < pts.length; i++) {
-      const x = pts[i][0];
-      const y = midY - pts[i][1] * scale;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1];
+      const b = pts[i];
+      const y1 = Math.max(laneTop + 2, Math.min(laneTop + laneH - 2, midY - a[1] * scale));
+      const y2 = Math.max(laneTop + 2, Math.min(laneTop + laneH - 2, midY - b[1] * scale));
+      ctx.strokeStyle = (a[2] || b[2]) ? "rgba(139, 149, 171, 0.32)" : color;
+      ctx.beginPath();
+      ctx.moveTo(a[0], y1);
+      ctx.lineTo(b[0], y2);
+      ctx.stroke();
     }
-    ctx.stroke();
 
-    // Mark local maxima (individual beats / cycles).
+    // Mark clean local maxima (individual beats / breaths) and pulse the HUD beat dot.
     ctx.fillStyle = color;
     for (let i = 1; i < pts.length - 1; i++) {
+      if (pts[i][2]) continue;
       const v = pts[i][1];
       if (v > peakAbs * 0.35 && v >= pts[i - 1][1] && v > pts[i + 1][1]) {
+        const y = Math.max(laneTop + 3, Math.min(laneTop + laneH - 3, midY - v * scale));
         ctx.beginPath();
-        ctx.arc(pts[i][0], midY - v * scale, 2.5 * dpr, 0, Math.PI * 2);
+        ctx.arc(pts[i][0], y, 2.5 * dpr, 0, Math.PI * 2);
         ctx.fill();
+        if (ch === 0 && pts[i][3] > lastPeakTime && tEnd - pts[i][3] < 0.45) {
+          lastPeakTime = pts[i][3];
+          flashBeat();
+        }
       }
     }
   }
@@ -821,7 +1136,6 @@ function drawSpectrogram() {
   const [fMin, fMax] = specRange;
   const hzToY = (hz) => H * (1 - (hz - fMin) / (fMax - fMin || 1));
 
-  // Waterfall heatmap.
   if (specCols.length) {
     const bins = specCols[0].length;
     const off = document.createElement("canvas");
@@ -848,7 +1162,6 @@ function drawSpectrogram() {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(off, plotX, 0, plotW, H);
 
-    // Instantaneous spectrum curve on the right strip.
     const latest = specCols[specCols.length - 1];
     const bx = plotX + plotW + Math.round(4 * dpr);
     ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
@@ -867,7 +1180,6 @@ function drawSpectrogram() {
     ctx.stroke();
   }
 
-  // Active passband overlays (supports multiple simultaneous bands).
   const bandsToDraw = specDrag
     ? [specDrag]
     : (state && state.bands && state.bands.length ? state.bands : (state ? [state.freq] : []));
@@ -886,7 +1198,6 @@ function drawSpectrogram() {
     ctx.setLineDash([]);
   }
 
-  // Locked frequency markers.
   const lockedLines = state && state.locked_peaks && state.locked_peaks.length
     ? state.locked_peaks
     : (state && state.locked_hz ? [state.locked_hz] : []);
@@ -902,7 +1213,6 @@ function drawSpectrogram() {
     }
   }
 
-  // Frequency axis ticks.
   ctx.fillStyle = "#8b95ab";
   ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   ctx.textAlign = "right";
@@ -974,7 +1284,7 @@ function updateConfig(patch, immediate = false) {
     send();
   } else {
     clearTimeout(sendTimer);
-    sendTimer = setTimeout(send, 60);
+    sendTimer = setTimeout(send, 45);
   }
 }
 
@@ -999,9 +1309,37 @@ function bindFreq() {
   $("freq-max-num").addEventListener("change", () => apply(false, true));
 }
 
+function bindSplitHandle() {
+  const handle = $("split-handle");
+  let dragging = false;
+  handle.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    dragging = true;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const m = imgRect();
+    if (!m) return;
+    const sr = $("stage").getBoundingClientRect();
+    const frac = Math.max(0.05, Math.min(0.95, (e.clientX - sr.left - m.ox) / (m.drawW || 1)));
+    splitDragPos = +frac.toFixed(3);
+    drawSplitOverlay();
+    updateConfig({ split_pos: splitDragPos });
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    const finalPos = splitDragPos;
+    splitDragPos = null;
+    if (finalPos !== null) updateConfig({ split_pos: finalPos }, true);
+  });
+}
+
 function bindControls() {
   bindFreq();
   bindSpectrogram();
+  bindSplitHandle();
   $("amp").addEventListener("input", () => {
     const v = parseFloat($("amp").value);
     $("amp-num").value = v;
@@ -1015,6 +1353,10 @@ function bindControls() {
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       try {
+        specCols = [];
+        specSeq = 0;
+        waveSamples = [];
+        waveSeq = 0;
         render(await api("/api/preset", { name: btn.dataset.preset }));
       } catch (e) {
         showBanner(e.message);
@@ -1056,7 +1398,15 @@ function bindControls() {
     if (!state) return;
     updateConfig({ face_mask: true, face_overlay: !state.face_overlay }, true);
   });
-  $("side-btn").addEventListener("click", () => state && updateConfig({ side_by_side: !state.side_by_side }, true));
+  $("xray-btn").addEventListener("click", () => state && updateConfig({ xray: !state.xray }, true));
+  $("split-btn").addEventListener("click", () => {
+    if (!state) return;
+    updateConfig({ split_pos: state.split_pos === null ? 0.5 : null, side_by_side: false }, true);
+  });
+  $("side-btn").addEventListener("click", () => {
+    if (!state) return;
+    updateConfig({ side_by_side: !state.side_by_side, split_pos: null }, true);
+  });
   $("stab-btn").addEventListener("click", () => state && updateConfig({ stabilize: !state.stabilize }, true));
   $("pause-btn").addEventListener("click", () => state && updateConfig({ paused: !state.paused }, true));
   $("clear-roi-btn").addEventListener("click", () => updateConfig({ region: null }, true));
@@ -1096,6 +1446,8 @@ function bindControls() {
     if (Number.isFinite(idx) && idx >= 0) {
       specCols = [];
       specSeq = 0;
+      waveSamples = [];
+      waveSeq = 0;
       updateConfig({ camera: idx }, true);
     }
   });
@@ -1104,6 +1456,8 @@ function bindControls() {
     if (Number.isFinite(idx) && idx >= 0) {
       specCols = [];
       specSeq = 0;
+      waveSamples = [];
+      waveSeq = 0;
       updateConfig({ camera: idx }, true);
     }
   });
@@ -1123,8 +1477,10 @@ function bindControls() {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
+    else if (e.key === "x" || e.key === "X") $("xray-btn").click();
+    else if (e.key === "w" || e.key === "W") $("split-btn").click();
     else if (e.key === "f" || e.key === "F") $("face-btn").click();
     else if (e.key === "t" || e.key === "T") $("flow-btn").click();
     else if (e.key === "s" || e.key === "S") $("side-btn").click();
@@ -1212,16 +1568,23 @@ function bindRoiDrag() {
       drag = null;
       specCols = [];
       specSeq = 0;
+      waveSamples = [];
+      waveSeq = 0;
       updateConfig({ region: box, face_mask: false }, true);
     }
   });
   stage.addEventListener("dblclick", () => {
     specCols = [];
     specSeq = 0;
+    waveSamples = [];
+    waveSeq = 0;
     updateConfig({ region: null }, true);
   });
   window.addEventListener("resize", () => {
-    if (state) drawRoiOverlay(drag || state.region);
+    if (state) {
+      drawRoiOverlay(drag || state.region);
+      drawSplitOverlay();
+    }
     drawWaveform();
     drawSpectrogram();
   });

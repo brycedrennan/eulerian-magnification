@@ -191,6 +191,32 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
         assert st["face_overlay"] is False
         assert st["track_motion"] is False
 
+        # Vitals preset activates dual pulse + breathing, X-Ray heatmap, and split wipe cleanly.
+        _, st = _http_json(f"{url}api/preset", {"name": "vitals"})
+        assert st["vitals"] is True
+        assert st["face_mask"] is True
+        assert st["track_motion"] is True
+        assert st["active_preset"] == "vitals"
+
+        _, st = _http_json(f"{url}api/config", {"xray": True, "split_pos": 0.4})
+        assert st["xray"] is True
+        assert st["split_pos"] == pytest.approx(0.4)
+        assert st["side_by_side"] is False
+        _wait_for_frames(url, st["frames"] + 3)
+        split_frame = _read_first_jpeg(f"{url}stream")
+        assert split_frame.shape == (270, 480, 3)
+
+        with pytest.raises(urllib.error.HTTPError, match="400"):
+            _http_json(f"{url}api/config", {"split_pos": 1.5})
+
+        _, st = _http_json(
+            f"{url}api/config",
+            {"xray": False, "split_pos": None, "vitals": False, "face_mask": False},
+        )
+        assert st["xray"] is False
+        assert st["split_pos"] is None
+        assert st["vitals"] is False
+
         # High frequency above Nyquist produces a warning instead of crashing.
         _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
         time.sleep(0.05)
