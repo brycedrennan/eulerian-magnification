@@ -238,9 +238,8 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
         _, st = _http_json(f"{url}api/config", {"baby_track": False, "zoom_roi": False})
 
         # High frequency above Nyquist produces a warning instead of crashing.
-        _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
-        time.sleep(0.05)
-        _, st = _http_json(f"{url}api/state")
+        _, st = _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
+        st = _wait_for_frames(url, st["frames"] + 2)
         assert st["warning"] and "below half the camera rate" in st["warning"]
 
         # Invalid config returns HTTP 400 cleanly.

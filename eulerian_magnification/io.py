@@ -49,7 +49,7 @@ def read_video(
         try:
             while limit is None or yielded < limit:
                 ok, frame = capture.read()
-                if not ok:
+                if not ok or frame is None or frame.size == 0:
                     break
                 decoded += 1
                 if has_timestamps:

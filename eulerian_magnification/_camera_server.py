@@ -17,6 +17,8 @@ _MAX_JSON_BODY = 65_536
 class _LiveSession(Protocol):
     @property
     def stopped(self) -> bool: ...
+    @property
+    def camera_active(self) -> bool: ...
     def state(self) -> dict[str, Any]: ...
     def spectrum(self, since: int = 0, wave_since: int = 0) -> dict[str, Any]: ...
     def next_jpeg(
@@ -121,11 +123,12 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             path = parsed.path
             if path == "/":
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(html_bytes)))
-                self.end_headers()
-                self.wfile.write(html_bytes)
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html_bytes)))
+                    self.end_headers()
+                    self.wfile.write(html_bytes)
             elif path == "/api/state":
                 self._send_json(session.state())
             elif path == "/api/spectrum":
@@ -141,19 +144,19 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
                     return
                 self._send_json(session.spectrum(since=since, wave_since=wave_since))
             elif path == "/stream":
-                self.send_response(HTTPStatus.OK)
-                self.send_header(
-                    "Content-Type", "multipart/x-mixed-replace; boundary=frame"
-                )
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
                 seq = -1
                 sent_frame = False
                 try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header(
+                        "Content-Type", "multipart/x-mixed-replace; boundary=frame"
+                    )
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
                     while not session.stopped:
                         seq, jpeg = session.next_jpeg(seq, timeout=1.0)
                         if jpeg is None:
-                            if sent_frame:
+                            if sent_frame or not session.camera_active:
                                 return
                             continue
                         header = (
@@ -167,7 +170,8 @@ def _make_handler(session: _LiveSession) -> type[BaseHTTPRequestHandler]:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
             else:
-                self.send_error(HTTPStatus.NOT_FOUND)
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_request_origin(require_origin=True):

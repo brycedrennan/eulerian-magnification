@@ -456,6 +456,11 @@ class _CameraSession:
         return self._stop_event.is_set()
 
     @property
+    def camera_active(self) -> bool:
+        with self._lock:
+            return self._config.camera is not None
+
+    @property
     def frames_shown(self) -> int:
         with self._lock:
             return self._frames_shown
@@ -821,10 +826,13 @@ class _CameraSession:
                 self._locked_peaks = []
                 self._candidate_peaks = []
                 self._candidate_hits = 0
+                self._weak_ticks = 0
             if region_changed or face_changed or width_changed or camera_changed:
                 self._spec_columns.clear()
                 self._wave_samples.clear()
                 self._skin_rgb_series.clear()
+                self._peaks = []
+                self._snr = 0.0
                 self._hotspot_map = None
             if width_changed or camera_changed:
                 self._history.clear()
@@ -1494,6 +1502,8 @@ class _CameraSession:
             self._history_times.clear()
             self._skin_rgb_series.clear()
             self._hotspot_map = None
+            if reset_geometry:
+                self._active_crop = (0.0, 0.0, 1.0, 1.0)
             if clear_baby:
                 self._baby_history.clear()
             if reset_face_tracker:
@@ -1861,16 +1871,23 @@ class _CameraSession:
                         )
                         with self._lock:
                             self._nominal_fps = pipe.nominal_fps
+                            self._fps = 0.0
+                            self._frame_size = None
                             self._zoom_factor = 1.0
                             self._dark_hint = None
                             self._warning = None
                     else:
+                        reverted_to_idle = False
                         with self._lock:
                             # Only revert if user has not already picked a different source.
                             if self._config.camera == target_cam:
                                 self._config.camera = pipe.active_camera
                                 self._camera_label = pipe.active_camera_label
                                 self._camera_id = pipe.active_camera_id
+                                reverted_to_idle = pipe.active_camera is None
+                        if reverted_to_idle:
+                            with self._frame_cond:
+                                self._frame_cond.notify_all()
                         if self._capture is None:
                             time.sleep(0.05)
                             continue
