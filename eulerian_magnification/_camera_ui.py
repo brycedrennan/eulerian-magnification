@@ -40,7 +40,7 @@ HTML = """<!doctype html>
     border-bottom: 1px solid var(--border);
     background: var(--panel);
   }
-  .brand { font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+  .brand { font-weight: 600; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill {
     font: 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
     padding: 4px 8px;
@@ -50,6 +50,7 @@ HTML = """<!doctype html>
     color: var(--muted);
   }
   .pill.live { color: var(--ok); border-color: rgba(34,197,94,0.35); }
+  .pill.lock { color: var(--accent); border-color: rgba(56,189,248,0.45); background: var(--accent-dim); }
   .pill.rec { color: #fff; background: var(--danger); border-color: var(--danger); animation: pulse 1.2s infinite; }
   @keyframes pulse { 50% { opacity: 0.65; } }
   .hud { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -81,7 +82,7 @@ HTML = """<!doctype html>
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 360px;
+    min-height: 320px;
     user-select: none;
     cursor: crosshair;
   }
@@ -89,7 +90,7 @@ HTML = """<!doctype html>
     display: block;
     width: 100%;
     height: auto;
-    max-height: calc(100vh - 150px);
+    max-height: calc(100vh - 340px);
     object-fit: contain;
     pointer-events: none;
   }
@@ -117,6 +118,58 @@ HTML = """<!doctype html>
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
+  }
+  .spec-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .spec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .spec-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  #spec {
+    display: block;
+    width: 100%;
+    height: 156px;
+    border-radius: 6px;
+    background: #07080d;
+    border: 1px solid var(--border);
+    cursor: ns-resize;
+  }
+  .peak-strip {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+    min-height: 26px;
+  }
+  .peak-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    padding: 3px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .peak-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
   }
   .panel {
     background: var(--panel);
@@ -151,12 +204,6 @@ HTML = """<!doctype html>
     border-color: var(--accent);
     color: #fff;
   }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #06131c;
-    font-weight: 600;
-  }
   button.danger { border-color: rgba(244,63,94,0.5); color: #fda4af; }
   button.danger.active, button.danger:hover {
     background: var(--danger);
@@ -190,23 +237,6 @@ HTML = """<!doctype html>
   }
   .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .toggle-btn { display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; }
-  .peaks { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
-  .peak-chip {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    padding: 5px 8px;
-    text-align: left;
-  }
-  .peak-bar {
-    height: 4px;
-    background: var(--accent);
-    border-radius: 2px;
-    margin-left: 8px;
-    min-width: 6px;
-  }
   details {
     border-top: 1px solid var(--border);
     padding-top: 10px;
@@ -237,11 +267,13 @@ HTML = """<!doctype html>
     <span>Eulerian Magnification</span>
     <span class="pill live" id="fps-pill">-- fps</span>
     <span class="pill" id="band-pill">--</span>
+    <span class="pill lock" id="lock-pill" style="display:none"></span>
     <span class="pill rec" id="rec-pill" style="display:none">REC</span>
   </div>
   <div class="hud">
     <label class="mono" style="display:flex;align-items:center;gap:6px">
       Camera
+      <select id="cam-select" style="display:none;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font:12px inherit"></select>
       <input id="cam-idx" type="number" min="0" max="16" step="1" style="width:54px">
       <button id="cam-apply">Switch</button>
     </label>
@@ -260,7 +292,18 @@ HTML = """<!doctype html>
     </div>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
-      <span>Keys: Space pause · S side-by-side · R record</span>
+      <span>Keys: Space pause · S side-by-side · A auto-tune · D denoise · R record</span>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-head">
+        <span class="spec-title">Live Spectrogram (click or drag to pick band)</span>
+        <span class="mono" id="spec-status">collecting window...</span>
+      </div>
+      <canvas id="spec"></canvas>
+      <div id="peaks" class="peak-strip">
+        <span class="mono">Hold still ~3s to lock onto a rhythm</span>
+      </div>
     </div>
   </div>
 
@@ -279,6 +322,22 @@ HTML = """<!doctype html>
       <div class="segmented">
         <button id="mode-motion" data-mode="motion">Motion</button>
         <button id="mode-color" data-mode="color">Color</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-title">Smart processing</div>
+      <div class="toggles">
+        <button id="auto-btn" class="toggle-btn">Auto-tune Hz</button>
+        <button id="denoise-btn" class="toggle-btn">Denoise</button>
+      </div>
+      <div class="field" style="margin-top:8px">
+        <div class="field-head"><span>Max honed frequencies</span><span class="mono" id="max-bands-val"></span></div>
+        <div class="btn-row" id="max-bands-btns">
+          <button data-max-bands="1">1</button>
+          <button data-max-bands="2">2</button>
+          <button data-max-bands="3">3</button>
+        </div>
       </div>
     </div>
 
@@ -315,6 +374,22 @@ HTML = """<!doctype html>
       </div>
     </div>
 
+    <div class="field" id="motion-levels-row">
+      <div class="field-head">
+        <span>Pyramid depth</span>
+        <span class="mono" id="levels-val"></span>
+      </div>
+      <input id="levels" type="range" min="2" max="7" step="1">
+    </div>
+
+    <div class="field" id="color-level-row">
+      <div class="field-head">
+        <span>Pyramid blur level</span>
+        <span class="mono" id="level-val"></span>
+      </div>
+      <input id="level" type="range" min="0" max="7" step="1">
+    </div>
+
     <div>
       <div class="section-title">View</div>
       <div class="toggles">
@@ -325,18 +400,17 @@ HTML = """<!doctype html>
       </div>
     </div>
 
-    <div>
-      <div class="section-title">Find rhythm (last ~5s)</div>
-      <button id="detect-btn" style="width:100%">Detect frequencies</button>
-      <div id="peaks" class="peaks"></div>
-    </div>
-
     <details>
       <summary>Advanced</summary>
       <div class="adv">
-        <div class="field" id="color-level-row">
-          <div class="field-head"><span>Color blur level</span><span class="mono" id="level-val"></span></div>
-          <input id="level" type="range" min="0" max="7" step="1">
+        <div class="field">
+          <div class="field-head"><span>Resolution</span><span class="mono" id="res-val"></span></div>
+          <div class="btn-row" id="res-btns">
+            <button data-width="480">480p</button>
+            <button data-width="640">640p</button>
+            <button data-width="960">960p</button>
+            <button data-width="1280">1280p</button>
+          </div>
         </div>
         <div class="field" id="color-chroma-row">
           <div class="field-head"><span>Chroma attenuation</span><span class="mono" id="chroma-val"></span></div>
@@ -363,6 +437,37 @@ let state = null;
 let drag = null;
 let sendTimer = null;
 
+// Spectrogram ring state.
+const SPEC_MAX_COLS = 120;
+let specSeq = 0;
+let specCols = [];
+let specRange = [0.15, 8.0];
+let specDrag = null;
+
+// 256-entry inferno-like RGBA palette for crisp waterfall rendering.
+const PALETTE = (() => {
+  const stops = [
+    [0.0, [7, 8, 16]],
+    [0.25, [48, 18, 92]],
+    [0.5, [156, 38, 108]],
+    [0.75, [238, 118, 34]],
+    [1.0, [252, 246, 164]],
+  ];
+  const lut = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s = 0;
+    while (s < stops.length - 2 && t > stops[s + 1][0]) s++;
+    const [t0, c0] = stops[s];
+    const [t1, c1] = stops[s + 1];
+    const f = (t - t0) / (t1 - t0 || 1);
+    lut[i * 3] = Math.round(c0[0] + f * (c1[0] - c0[0]));
+    lut[i * 3 + 1] = Math.round(c0[1] + f * (c1[1] - c0[1]));
+    lut[i * 3 + 2] = Math.round(c0[2] + f * (c1[2] - c0[2]));
+  }
+  return lut;
+})();
+
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : {
     method: "POST",
@@ -385,11 +490,62 @@ function showBanner(msg) {
   }
 }
 
+function renderPeaks(peaks) {
+  const box = $("peaks");
+  if (!peaks || !peaks.length) {
+    box.innerHTML = '<span class="mono">Hold still ~3s to lock onto rhythms</span>';
+    return;
+  }
+  const activeBands = state && state.bands ? state.bands : [];
+  box.innerHTML = "";
+  for (const p of peaks) {
+    const inside = activeBands.some(([lo, hi]) => p.hz >= lo && p.hz <= hi);
+    const b = document.createElement("button");
+    b.className = "peak-chip" + (inside ? " active" : "");
+    b.title = inside ? "Click to remove this frequency band" : "Click to add this frequency band";
+    b.innerHTML = `<span class="peak-dot" style="opacity:${Math.max(0.3, p.strength)}"></span>${p.hz.toFixed(2)} Hz · ${Math.round(p.hz * 60)}/min`;
+    b.addEventListener("click", () => {
+      const half = Math.max(0.12, p.hz * 0.18);
+      const nyq = state && state.fps ? state.fps / 2 - 0.1 : 14.5;
+      const lo = Math.max(0.05, +(p.hz - half).toFixed(2));
+      const hi = Math.min(nyq, +(p.hz + half).toFixed(2));
+      if (lo >= hi) return;
+      let next = activeBands.map((x) => [x[0], x[1]]);
+      if (inside && next.length > 1) {
+        next = next.filter(([a, c]) => !(p.hz >= a && p.hz <= c));
+      } else if (!inside) {
+        next.push([lo, hi]);
+      } else {
+        next = [[lo, hi]];
+      }
+      updateConfig({ bands: next, auto_tune: false }, true);
+    });
+    box.appendChild(b);
+  }
+}
+
 function render(s) {
   state = s;
   const nyq = s.fps ? Math.max(1, +(s.fps / 2 - 0.1).toFixed(2)) : 14.5;
+  const bands = s.bands && s.bands.length ? s.bands : [s.freq];
   $("fps-pill").textContent = s.fps ? `${s.fps.toFixed(1)} fps` : "calibrating...";
-  $("band-pill").textContent = `${s.mode} · ${s.freq[0].toFixed(2)}–${s.freq[1].toFixed(2)} Hz · ${s.amplification}×`;
+  $("band-pill").textContent = bands.length > 1
+    ? `${s.mode} · ${bands.length} bands · ${s.amplification}×`
+    : `${s.mode} · ${s.freq[0].toFixed(2)}–${s.freq[1].toFixed(2)} Hz · ${s.amplification}×`;
+
+  const lockPill = $("lock-pill");
+  const locked = s.locked_peaks && s.locked_peaks.length ? s.locked_peaks : (s.locked_hz ? [s.locked_hz] : []);
+  if (s.auto_tune && locked.length) {
+    lockPill.style.display = "";
+    lockPill.textContent = "LOCK " + locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ");
+  } else {
+    lockPill.style.display = "none";
+  }
+
+  $("max-bands-val").textContent = `up to ${s.max_bands}`;
+  document.querySelectorAll("[data-max-bands]").forEach((btn) => {
+    btn.classList.toggle("active", parseInt(btn.dataset.maxBands, 10) === s.max_bands);
+  });
 
   const recPill = $("rec-pill");
   const recBtn = $("record-btn");
@@ -406,6 +562,8 @@ function render(s) {
 
   $("mode-motion").classList.toggle("active", s.mode === "motion");
   $("mode-color").classList.toggle("active", s.mode === "color");
+  $("auto-btn").classList.toggle("active", s.auto_tune);
+  $("denoise-btn").classList.toggle("active", s.denoise);
   $("side-btn").classList.toggle("active", s.side_by_side);
   $("stab-btn").classList.toggle("active", s.stabilize);
   $("pause-btn").classList.toggle("active", s.paused);
@@ -425,25 +583,233 @@ function render(s) {
   $("amp-label").textContent = `${s.amplification}×`;
 
   const isColor = s.mode === "color";
+  $("motion-levels-row").style.display = isColor ? "none" : "";
   $("color-level-row").style.display = isColor ? "" : "none";
   $("color-chroma-row").style.display = isColor ? "" : "none";
   $("motion-sigma-row").style.display = isColor ? "none" : "";
+
+  const minDim = s.frame_size ? Math.min(s.frame_size[0], s.frame_size[1]) : 360;
+  const autoLevels = Math.max(2, Math.floor(Math.log2(minDim / 16)) + 1);
+  const effLevels = s.levels ?? autoLevels;
+  const maxLevels = Math.max(2, Math.floor(Math.log2(minDim / 8)) + 1);
+  $("levels").max = Math.min(8, maxLevels);
+  $("levels").value = effLevels;
+  const coarseMotionPx = Math.max(1, Math.round(minDim / (2 ** (effLevels - 1))));
+  $("levels-val").textContent = `${effLevels} lvl (min ${coarseMotionPx}px)`;
+
   $("level").value = s.level;
-  $("level-val").textContent = s.level;
+  const coarseColorPx = Math.max(1, Math.round(minDim / (2 ** s.level)));
+  $("level-val").textContent = `lvl ${s.level} (min ${coarseColorPx}px)`;
+
+  $("res-val").textContent = s.frame_size ? `${s.frame_size[0]}×${s.frame_size[1]}` : `${s.max_width}px`;
+  document.querySelectorAll("[data-width]").forEach((btn) => {
+    btn.classList.toggle("active", parseInt(btn.dataset.width, 10) === s.max_width);
+  });
+
   $("chroma").value = s.chroma_attenuation;
   $("chroma-val").textContent = s.chroma_attenuation;
   $("sigma").value = s.sigma;
   $("sigma-val").textContent = s.sigma;
   $("order").value = s.order;
   $("order-val").textContent = s.order;
-  if (document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
+  if (s.cameras && s.cameras.length) {
+    const sel = $("cam-select");
+    const key = s.cameras.map((c) => `${c.index}:${c.name}`).join("|");
+    if (sel.dataset.key !== key) {
+      sel.innerHTML = "";
+      for (const c of s.cameras) {
+        const opt = document.createElement("option");
+        opt.value = c.index;
+        opt.textContent = `[${c.index}] ${c.name}`;
+        sel.appendChild(opt);
+      }
+      sel.dataset.key = key;
+    }
+    sel.style.display = "";
+    sel.value = String(s.camera);
+    $("cam-idx").style.display = "none";
+    $("cam-apply").style.display = "none";
+  } else {
+    $("cam-select").style.display = "none";
+    $("cam-idx").style.display = "";
+    $("cam-apply").style.display = "";
+    if (document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
+  }
 
   $("roi-hint").textContent = s.region
     ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
     : "Drag on video to magnify one region. Double-click or Esc to clear.";
 
+  $("spec-status").textContent = locked.length
+    ? `Auto-locked ${locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ")} · SNR ${s.snr}×`
+    : (s.auto_tune ? `Auto-tuning… SNR ${s.snr}×` : `Manual · ${bands.map(([a, b]) => `${a.toFixed(2)}–${b.toFixed(2)}`).join(", ")} Hz`);
+
+  renderPeaks(s.peaks);
   showBanner(s.warning || s.error || "");
   drawRoiOverlay(drag || s.region);
+  drawSpectrogram();
+}
+
+function drawSpectrogram() {
+  const canvas = $("spec");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(rect.width * dpr);
+  const H = Math.round(rect.height * dpr);
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#07080d";
+  ctx.fillRect(0, 0, W, H);
+
+  const axisW = Math.round(48 * dpr);
+  const barW = Math.round(56 * dpr);
+  const plotX = axisW;
+  const plotW = Math.max(20, W - axisW - barW - Math.round(6 * dpr));
+  const [fMin, fMax] = specRange;
+  const hzToY = (hz) => H * (1 - (hz - fMin) / (fMax - fMin || 1));
+
+  // Waterfall heatmap.
+  if (specCols.length) {
+    const bins = specCols[0].length;
+    const off = document.createElement("canvas");
+    off.width = SPEC_MAX_COLS;
+    off.height = bins;
+    const octx = off.getContext("2d");
+    const img = octx.createImageData(SPEC_MAX_COLS, bins);
+    const px = img.data;
+    const offset = SPEC_MAX_COLS - specCols.length;
+    for (let c = 0; c < specCols.length; c++) {
+      const col = specCols[c];
+      const x = offset + c;
+      for (let b = 0; b < bins; b++) {
+        const y = bins - 1 - b;
+        const v = col[b] & 255;
+        const idx = (y * SPEC_MAX_COLS + x) * 4;
+        px[idx] = PALETTE[v * 3];
+        px[idx + 1] = PALETTE[v * 3 + 1];
+        px[idx + 2] = PALETTE[v * 3 + 2];
+        px[idx + 3] = 255;
+      }
+    }
+    octx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, plotX, 0, plotW, H);
+
+    // Instantaneous spectrum curve on the right strip.
+    const latest = specCols[specCols.length - 1];
+    const bx = plotX + plotW + Math.round(4 * dpr);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = Math.max(1, dpr);
+    ctx.beginPath();
+    ctx.moveTo(bx, H);
+    for (let b = 0; b < bins; b++) {
+      const y = H * (1 - b / (bins - 1 || 1));
+      const x = bx + (latest[b] / 255) * (barW - 4 * dpr);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(bx, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Active passband overlays (supports multiple simultaneous bands).
+  const bandsToDraw = specDrag
+    ? [specDrag]
+    : (state && state.bands && state.bands.length ? state.bands : (state ? [state.freq] : []));
+  for (const band of bandsToDraw) {
+    const yHi = Math.max(0, Math.min(H, hzToY(band[1])));
+    const yLo = Math.max(0, Math.min(H, hzToY(band[0])));
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.fillRect(plotX, yHi, plotW, Math.max(2, yLo - yHi));
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+    ctx.lineWidth = Math.max(1, 1.5 * dpr);
+    ctx.setLineDash([4 * dpr, 4 * dpr]);
+    ctx.beginPath();
+    ctx.moveTo(plotX, yHi); ctx.lineTo(plotX + plotW, yHi);
+    ctx.moveTo(plotX, yLo); ctx.lineTo(plotX + plotW, yLo);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Locked frequency markers.
+  const lockedLines = state && state.locked_peaks && state.locked_peaks.length
+    ? state.locked_peaks
+    : (state && state.locked_hz ? [state.locked_hz] : []);
+  for (const hz of lockedLines) {
+    const yL = hzToY(hz);
+    if (yL >= 0 && yL <= H) {
+      ctx.strokeStyle = "#22c55e";
+      ctx.lineWidth = Math.max(1, 1.5 * dpr);
+      ctx.beginPath();
+      ctx.moveTo(plotX, yL);
+      ctx.lineTo(plotX + plotW, yL);
+      ctx.stroke();
+    }
+  }
+
+  // Frequency axis ticks.
+  ctx.fillStyle = "#8b95ab";
+  ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  const step = fMax - fMin > 6 ? 2 : 1;
+  for (let hz = Math.ceil(fMin); hz <= Math.floor(fMax); hz += step) {
+    const y = hzToY(hz);
+    ctx.fillText(`${hz}Hz`, axisW - 6 * dpr, y);
+    ctx.strokeStyle = "rgba(139, 149, 171, 0.18)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(plotX, y);
+    ctx.lineTo(plotX + plotW, y);
+    ctx.stroke();
+  }
+}
+
+function bindSpectrogram() {
+  const canvas = $("spec");
+  const yToHz = (ev) => {
+    const r = canvas.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, 1 - (ev.clientY - r.top) / (r.height || 1)));
+    return +(specRange[0] + frac * (specRange[1] - specRange[0])).toFixed(2);
+  };
+  let startHz = null;
+  canvas.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    startHz = yToHz(e);
+    specDrag = null;
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (startHz === null) return;
+    const cur = yToHz(e);
+    const lo = Math.min(startHz, cur);
+    const hi = Math.max(startHz, cur);
+    if (hi - lo >= 0.1) {
+      specDrag = [lo, hi];
+      drawSpectrogram();
+    }
+  });
+  window.addEventListener("mouseup", () => {
+    if (startHz === null) return;
+    const s = startHz;
+    startHz = null;
+    if (specDrag) {
+      const band = specDrag;
+      specDrag = null;
+      updateConfig({ freq: band, auto_tune: false }, true);
+    } else {
+      const half = Math.max(0.15, s * 0.2);
+      const nyq = state && state.fps ? state.fps / 2 - 0.1 : 14.5;
+      const lo = Math.max(0.05, +(s - half).toFixed(2));
+      const hi = Math.min(nyq, +(s + half).toFixed(2));
+      if (lo < hi) updateConfig({ freq: [lo, hi], auto_tune: false }, true);
+    }
+  });
 }
 
 function updateConfig(patch, immediate = false) {
@@ -476,7 +842,7 @@ function bindFreq() {
     $("freq-max").value = $("freq-max-num").value = hi;
     $("low-bpm").textContent = `${Math.round(lo * 60)}/min`;
     $("high-bpm").textContent = `${Math.round(hi * 60)}/min`;
-    updateConfig({ freq: [lo, hi] }, immediate);
+    updateConfig({ freq: [lo, hi], auto_tune: false }, immediate);
   };
   $("freq-min").addEventListener("input", () => apply(true, false));
   $("freq-max").addEventListener("input", () => apply(true, false));
@@ -486,6 +852,7 @@ function bindFreq() {
 
 function bindControls() {
   bindFreq();
+  bindSpectrogram();
   $("amp").addEventListener("input", () => {
     const v = parseFloat($("amp").value);
     $("amp-num").value = v;
@@ -508,15 +875,32 @@ function bindControls() {
   document.querySelectorAll("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", () => updateConfig({ mode: btn.dataset.mode }, true));
   });
+  $("auto-btn").addEventListener("click", () => state && updateConfig({ auto_tune: !state.auto_tune }, true));
+  $("denoise-btn").addEventListener("click", () => state && updateConfig({ denoise: !state.denoise }, true));
+  document.querySelectorAll("[data-max-bands]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      updateConfig({ max_bands: parseInt(btn.dataset.maxBands, 10) }, true);
+    });
+  });
   $("side-btn").addEventListener("click", () => state && updateConfig({ side_by_side: !state.side_by_side }, true));
   $("stab-btn").addEventListener("click", () => state && updateConfig({ stabilize: !state.stabilize }, true));
   $("pause-btn").addEventListener("click", () => state && updateConfig({ paused: !state.paused }, true));
   $("clear-roi-btn").addEventListener("click", () => updateConfig({ region: null }, true));
 
+  $("levels").addEventListener("input", () => {
+    const v = parseInt($("levels").value, 10);
+    $("levels-val").textContent = `${v} lvl`;
+    updateConfig({ levels: v });
+  });
   $("level").addEventListener("input", () => {
     const v = parseInt($("level").value, 10);
-    $("level-val").textContent = v;
+    $("level-val").textContent = `lvl ${v}`;
     updateConfig({ level: v });
+  });
+  document.querySelectorAll("[data-width]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      updateConfig({ max_width: parseInt(btn.dataset.width, 10), region: null }, true);
+    });
   });
   $("chroma").addEventListener("input", () => {
     const v = parseFloat($("chroma").value);
@@ -533,36 +917,20 @@ function bindControls() {
     $("order-val").textContent = v;
     updateConfig({ order: v });
   });
+  $("cam-select").addEventListener("change", () => {
+    const idx = parseInt($("cam-select").value, 10);
+    if (Number.isFinite(idx) && idx >= 0) {
+      specCols = [];
+      specSeq = 0;
+      updateConfig({ camera: idx }, true);
+    }
+  });
   $("cam-apply").addEventListener("click", () => {
     const idx = parseInt($("cam-idx").value, 10);
-    if (Number.isFinite(idx) && idx >= 0) updateConfig({ camera: idx }, true);
-  });
-
-  $("detect-btn").addEventListener("click", async () => {
-    const box = $("peaks");
-    box.innerHTML = '<span class="mono">Analyzing...</span>';
-    try {
-      const { peaks } = await api("/api/detect", {});
-      if (!peaks.length) {
-        box.innerHTML = '<span class="mono">No clear rhythm yet — hold still for a few seconds.</span>';
-        return;
-      }
-      box.innerHTML = "";
-      for (const p of peaks) {
-        const b = document.createElement("button");
-        b.className = "peak-chip";
-        b.innerHTML = `<span>${p.hz.toFixed(2)} Hz · ${Math.round(p.hz * 60)}/min</span><span class="peak-bar" style="width:${Math.max(8, Math.round(p.strength * 70))}px"></span>`;
-        b.addEventListener("click", () => {
-          const half = Math.max(0.15, p.hz * 0.2);
-          const nyq = state && state.fps ? state.fps / 2 - 0.1 : 14.5;
-          const lo = Math.max(0.05, +(p.hz - half).toFixed(2));
-          const hi = Math.min(nyq, +(p.hz + half).toFixed(2));
-          if (lo < hi) updateConfig({ freq: [lo, hi] }, true);
-        });
-        box.appendChild(b);
-      }
-    } catch (e) {
-      box.innerHTML = `<span class="mono">${e.message}</span>`;
+    if (Number.isFinite(idx) && idx >= 0) {
+      specCols = [];
+      specSeq = 0;
+      updateConfig({ camera: idx }, true);
     }
   });
 
@@ -584,6 +952,8 @@ function bindControls() {
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
     else if (e.key === "s" || e.key === "S") $("side-btn").click();
+    else if (e.key === "a" || e.key === "A") $("auto-btn").click();
+    else if (e.key === "d" || e.key === "D") $("denoise-btn").click();
     else if (e.key === "r" || e.key === "R") $("record-btn").click();
     else if (e.key === "Escape") $("clear-roi-btn").click();
   });
@@ -664,21 +1034,42 @@ function bindRoiDrag() {
     if (drag) {
       const box = drag;
       drag = null;
+      specCols = [];
+      specSeq = 0;
       updateConfig({ region: box }, true);
     }
   });
-  stage.addEventListener("dblclick", () => updateConfig({ region: null }, true));
-  window.addEventListener("resize", () => state && drawRoiOverlay(drag || state.region));
+  stage.addEventListener("dblclick", () => {
+    specCols = [];
+    specSeq = 0;
+    updateConfig({ region: null }, true);
+  });
+  window.addEventListener("resize", () => {
+    if (state) drawRoiOverlay(drag || state.region);
+    drawSpectrogram();
+  });
 }
 
 async function poll() {
   try {
-    render(await api("/api/state"));
+    const [st, sp] = await Promise.all([
+      api("/api/state"),
+      api(`/api/spectrum?since=${specSeq}`),
+    ]);
+    specRange = [sp.freq_min, sp.freq_max];
+    if (sp.columns && sp.columns.length) {
+      for (const col of sp.columns) specCols.push(col);
+      if (specCols.length > SPEC_MAX_COLS) {
+        specCols = specCols.slice(specCols.length - SPEC_MAX_COLS);
+      }
+      specSeq = sp.seq;
+    }
+    render(st);
   } catch (_) {
     $("closed").classList.add("show");
     return;
   }
-  setTimeout(poll, 750);
+  setTimeout(poll, 350);
 }
 
 bindControls();

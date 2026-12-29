@@ -116,7 +116,7 @@ def test_camera_options(monkeypatch):
     assert calls == [
         (
             ((0.4, 3.0), None, "motion"),
-            {"side_by_side": False, "stabilize": False, "camera": 0},
+            {"side_by_side": False, "stabilize": False, "camera": None},
         )
     ]
 
@@ -288,7 +288,7 @@ def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
             {
                 "side_by_side": False,
                 "stabilize": False,
-                "camera": 0,
+                "camera": None,
                 "output": out,
                 "max_width": 320,
                 "port": 8765,

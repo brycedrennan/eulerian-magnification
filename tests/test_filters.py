@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from eulerian_magnification.filters import Bandpass
+from eulerian_magnification.filters import Bandpass, MultiBandpass, merge_bands
 
 
 def _run(filt, signal):
@@ -42,3 +42,30 @@ def test_rejects_bad_fps(fps):
 def test_rejects_non_positive_order(order):
     with pytest.raises(ValueError, match="order must be at least 1"):
         Bandpass(30, 1, 2, order=order)
+
+
+def test_multibandpass_passes_both_bands_and_suppresses_between():
+    fps = 30
+    t = np.arange(900) / fps
+    tail = slice(450, None)
+    filt = lambda: MultiBandpass(fps, [(0.6, 1.0), (3.5, 4.5)], order=2)  # noqa: E731
+    assert _run(filt(), np.sin(2 * np.pi * 0.8 * t))[tail].std() == pytest.approx(
+        np.sqrt(0.5), rel=0.08
+    )
+    assert _run(filt(), np.sin(2 * np.pi * 4.0 * t))[tail].std() == pytest.approx(
+        np.sqrt(0.5), rel=0.08
+    )
+    # Frequency right between the two bands and above them are both suppressed.
+    assert _run(filt(), np.sin(2 * np.pi * 2.2 * t))[tail].std() < 0.08
+    assert _run(filt(), np.sin(2 * np.pi * 8.0 * t))[tail].std() < 0.05
+
+
+def test_merge_bands_merges_overlaps_and_validates():
+    assert merge_bands([(2.0, 3.0), (0.5, 1.0), (0.8, 1.5)]) == [
+        (0.5, 1.5),
+        (2.0, 3.0),
+    ]
+    with pytest.raises(ValueError, match="at least one"):
+        merge_bands([])
+    with pytest.raises(ValueError, match="need 0 < freq_min < freq_max"):
+        merge_bands([(2.0, 1.0)])

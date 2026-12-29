@@ -274,7 +274,10 @@ def camera(
     color: Color = False,
     side_by_side: SideBySide = False,
     stabilize: Stabilize = False,
-    camera: Annotated[int, typer.Option(help="Which camera, counting from 0.")] = 0,
+    camera: Annotated[
+        int | None,
+        typer.Option(help="Which camera, counting from 0 (default: built-in camera)."),
+    ] = None,
     output: Annotated[
         Path | None,
         typer.Option("--output", "-o", help="Also save the live magnified video here."),

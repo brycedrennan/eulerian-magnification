@@ -1,7 +1,24 @@
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import scipy.signal
+
+
+def merge_bands(bands: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Validate and merge overlapping frequency bands into sorted disjoint (lo, hi) pairs."""
+    if not bands:
+        raise ValueError("need at least one frequency band")
+    ordered = sorted((float(lo), float(hi)) for lo, hi in bands)
+    merged: list[tuple[float, float]] = []
+    for lo, hi in ordered:
+        if not 0 < lo < hi < math.inf:
+            raise ValueError(f"need 0 < freq_min < freq_max, got {lo:g}-{hi:g} Hz")
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
 
 
 class Bandpass:
@@ -38,3 +55,30 @@ class Bandpass:
             z[1] = b2 * x - a2 * y
             x = y
         return x
+
+
+class MultiBandpass:
+    """Streaming multi-band filter: passes each disjoint (lo, hi) band and suppresses the rest."""
+
+    def __init__(
+        self, fps: float, bands: Sequence[tuple[float, float]], order: int = 1
+    ):
+        merged = merge_bands(bands)
+        self._filters = [Bandpass(fps, lo, hi, order) for lo, hi in merged]
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        out = self._filters[0](x)
+        for filt in self._filters[1:]:
+            out = out + filt(x)
+        return out
+
+
+def make_bandpass(
+    fps: float, bands: Sequence[tuple[float, float]], order: int = 1
+) -> Bandpass | MultiBandpass:
+    """Return a single `Bandpass` when one band suffices, else a `MultiBandpass`."""
+    merged = merge_bands(bands)
+    if len(merged) == 1:
+        lo, hi = merged[0]
+        return Bandpass(fps, lo, hi, order)
+    return MultiBandpass(fps, merged, order)

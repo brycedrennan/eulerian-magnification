@@ -1,6 +1,9 @@
+import ctypes
+import ctypes.util
 import json
 import math
 import os
+import sys
 import threading
 import time
 import webbrowser
@@ -13,10 +16,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
+from scipy.signal import find_peaks
 
 from eulerian_magnification._camera_ui import HTML
 from eulerian_magnification.api import (
@@ -24,14 +28,27 @@ from eulerian_magnification.api import (
     Magnifier,
     Mode,
     _detect_peaks,
+    _peak_freq,
+    _power_spectrum,
     _validate_region,
 )
+from eulerian_magnification.filters import merge_bands
 from eulerian_magnification.io import _writer
 
 _MAX_WIDTH = 640  # keeps up with a 30 fps camera on a laptop
 _JPEG_QUALITY = 82
 _HISTORY_FRAMES = 150
 _HISTORY_MAX_SIDE = 160
+_SPECTRUM_BINS = 80
+_SPECTRUM_COLUMNS = 120
+_SPECTRUM_INTERVAL = 0.33
+_AUTO_SNR_MIN = 3.5
+
+_PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
+    "pulse": (0.65, 3.0),
+    "breathing": (0.15, 0.8),
+    "baby-breathing": (0.3, 3.5),
+}
 
 
 @dataclass
@@ -39,6 +56,8 @@ class _LiveConfig:
     freq: tuple[float, float]
     amplification: float
     mode: Mode
+    bands: list[tuple[float, float]] | None = None
+    max_bands: int = 3
     level: int = 4
     chroma_attenuation: float = 1.0
     levels: int | None = None
@@ -48,8 +67,14 @@ class _LiveConfig:
     side_by_side: bool = False
     region: tuple[int, int, int, int] | None = None
     paused: bool = False
+    auto_tune: bool = True
+    denoise: bool = True
+    auto_range: tuple[float, float] = (0.15, 6.0)
     camera: int = 0
     max_width: int = _MAX_WIDTH
+
+    def active_bands(self) -> list[tuple[float, float]]:
+        return list(self.bands) if self.bands else [self.freq]
 
 
 class _LiveRecorder:
@@ -87,7 +112,7 @@ class _LiveRecorder:
 
 
 class _CameraSession:
-    """Owns the camera thread, live `Magnifier`, rolling frequency buffer, and optional recorder."""
+    """Owns the camera thread, live `Magnifier`, rolling spectrogram/auto-tuner, and recorder."""
 
     def __init__(
         self,
@@ -112,11 +137,27 @@ class _CameraSession:
         self._error: str | None = None
         self._fatal: Exception | None = None
 
-        # Rolling small grayscale frames for live "Detect frequencies".
+        # Rolling small grayscale frames for live spectrogram and frequency honing.
         self._history: deque[np.ndarray] = deque(maxlen=_HISTORY_FRAMES)
         self._history_times: deque[float] = deque(maxlen=_HISTORY_FRAMES)
 
+        # Live spectrogram & auto-tuning state.
+        self._spec_seq = 0
+        self._spec_columns: deque[tuple[int, list[int]]] = deque(
+            maxlen=_SPECTRUM_COLUMNS
+        )
+        self._spec_range: tuple[float, float] = (0.15, 8.0)
+        self._peaks: list[dict[str, float]] = []
+        self._locked_hz: float | None = None
+        self._locked_peaks: list[float] = []
+        self._candidate_peaks: list[float] = []
+        self._candidate_hits = 0
+        self._weak_ticks = 0
+        self._snr: float = 0.0
+        self._last_spec_time: float = -1e9
+
         self._default_output = output
+        self._cameras = _list_cameras()
         self._want_recording = output is not None
         self._recording_path: Path | None = output
         self._recorder: _LiveRecorder | None = None
@@ -149,11 +190,15 @@ class _CameraSession:
     def state(self) -> dict[str, Any]:
         with self._lock:
             c = self._config
+            active = c.active_bands()
             return {
                 "freq": [c.freq[0], c.freq[1]],
+                "bands": [[lo, hi] for lo, hi in active],
+                "max_bands": c.max_bands,
                 "amplification": c.amplification,
                 "mode": c.mode,
                 "level": c.level,
+                "levels": c.levels,
                 "chroma_attenuation": c.chroma_attenuation,
                 "sigma": c.sigma,
                 "order": c.order,
@@ -161,7 +206,16 @@ class _CameraSession:
                 "side_by_side": c.side_by_side,
                 "region": list(c.region) if c.region is not None else None,
                 "paused": c.paused,
+                "auto_tune": c.auto_tune,
+                "denoise": c.denoise,
+                "locked_hz": round(self._locked_hz, 3)
+                if self._locked_hz is not None
+                else None,
+                "locked_peaks": [round(hz, 3) for hz in self._locked_peaks],
+                "snr": round(self._snr, 1),
+                "peaks": list(self._peaks),
                 "camera": c.camera,
+                "cameras": self._cameras,
                 "max_width": c.max_width,
                 "fps": round(self._fps, 2) if self._fps > 0 else None,
                 "frame_size": list(self._frame_size) if self._frame_size else None,
@@ -175,6 +229,27 @@ class _CameraSession:
                 "presets": list(PRESETS),
             }
 
+    def spectrum(self, since: int = 0) -> dict[str, Any]:
+        with self._lock:
+            cols = [col for seq, col in self._spec_columns if seq > since]
+            active = self._config.active_bands()
+            return {
+                "seq": self._spec_seq,
+                "freq_min": self._spec_range[0],
+                "freq_max": self._spec_range[1],
+                "bins": _SPECTRUM_BINS,
+                "columns": cols,
+                "peaks": list(self._peaks),
+                "locked_hz": round(self._locked_hz, 3)
+                if self._locked_hz is not None
+                else None,
+                "locked_peaks": [round(hz, 3) for hz in self._locked_peaks],
+                "snr": round(self._snr, 1),
+                "band": [self._config.freq[0], self._config.freq[1]],
+                "bands": [[lo, hi] for lo, hi in active],
+                "auto_tune": self._config.auto_tune,
+            }
+
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             c = self._config
@@ -183,7 +258,20 @@ class _CameraSession:
                 raise ValueError(f"mode must be 'motion' or 'color', got {new_mode!r}")
 
             new_freq = c.freq
-            if "freq" in patch:
+            new_bands = c.bands
+            manual_freq = "freq" in patch or "bands" in patch
+            if "bands" in patch:
+                raw_bands = patch["bands"]
+                if not isinstance(raw_bands, list) or not raw_bands:
+                    raise ValueError("bands must be a non-empty list of [low, high]")
+                parsed = []
+                for item in raw_bands:
+                    if not isinstance(item, list) or len(item) != 2:
+                        raise ValueError("each band must be [low, high]")
+                    parsed.append((float(item[0]), float(item[1])))
+                new_bands = merge_bands(parsed)
+                new_freq = new_bands[0]
+            elif "freq" in patch:
                 raw = patch["freq"]
                 if not isinstance(raw, list) or len(raw) != 2:
                     raise ValueError("freq must be [low, high]")
@@ -191,6 +279,11 @@ class _CameraSession:
                 if not (0 < lo < hi < math.inf):
                     raise ValueError(f"need 0 < low < high, got {lo:g}-{hi:g} Hz")
                 new_freq = (lo, hi)
+                new_bands = [new_freq]
+
+            new_max_bands = int(patch.get("max_bands", c.max_bands))
+            if not 1 <= new_max_bands <= 5:
+                raise ValueError(f"max_bands must be 1..5, got {new_max_bands}")
 
             new_amp = float(patch.get("amplification", c.amplification))
             if not (0 <= new_amp < math.inf):
@@ -199,6 +292,20 @@ class _CameraSession:
             new_level = int(patch.get("level", c.level))
             if new_level < 0:
                 raise ValueError(f"level must be non-negative, got {new_level}")
+
+            new_levels = c.levels
+            if "levels" in patch:
+                raw_levels = patch["levels"]
+                if raw_levels is None:
+                    new_levels = None
+                else:
+                    new_levels = int(raw_levels)
+                    if new_levels < 2:
+                        raise ValueError(f"levels must be at least 2, got {new_levels}")
+
+            new_max_width = int(patch.get("max_width", c.max_width))
+            if new_max_width < 64:
+                raise ValueError(f"max_width must be at least 64, got {new_max_width}")
 
             new_chroma = float(patch.get("chroma_attenuation", c.chroma_attenuation))
             if not math.isfinite(new_chroma):
@@ -213,6 +320,7 @@ class _CameraSession:
                 raise ValueError(f"order must be at least 1, got {new_order}")
 
             new_region = c.region
+            region_changed = False
             if "region" in patch:
                 raw_reg = patch["region"]
                 if raw_reg is None:
@@ -232,15 +340,31 @@ class _CameraSession:
                         else None
                     )
                     new_region = _validate_region(box, shape)
+                region_changed = new_region != c.region
 
             new_camera = int(patch.get("camera", c.camera))
             if new_camera < 0:
                 raise ValueError("camera index must be non-negative")
 
+            new_auto = (
+                bool(patch["auto_tune"])
+                if "auto_tune" in patch
+                else (False if manual_freq else c.auto_tune)
+            )
+            new_denoise = bool(patch.get("denoise", c.denoise))
+
+            if "auto_range" in patch:
+                ar = patch["auto_range"]
+                c.auto_range = (float(ar[0]), float(ar[1]))
+
             c.mode = new_mode
             c.freq = new_freq
+            c.bands = new_bands
+            c.max_bands = new_max_bands
             c.amplification = new_amp
             c.level = new_level
+            c.levels = new_levels
+            c.max_width = new_max_width
             c.chroma_attenuation = new_chroma
             c.sigma = new_sigma
             c.order = new_order
@@ -248,7 +372,16 @@ class _CameraSession:
             c.side_by_side = bool(patch.get("side_by_side", c.side_by_side))
             c.region = new_region
             c.paused = bool(patch.get("paused", c.paused))
+            c.auto_tune = new_auto
+            c.denoise = new_denoise
             c.camera = new_camera
+            if not new_auto or region_changed:
+                self._locked_hz = None
+                self._locked_peaks = []
+                self._candidate_peaks = []
+                self._candidate_hits = 0
+            if region_changed:
+                self._spec_columns.clear()
             self._error = None
             self._config_version += 1
         return self.state()
@@ -257,11 +390,19 @@ class _CameraSession:
         if name not in PRESETS:
             raise ValueError(f"unknown preset {name!r}")
         cfg = PRESETS[name]
+        with self._lock:
+            keep_auto = self._config.auto_tune
+            self._locked_hz = None
+            self._locked_peaks = []
+            self._candidate_peaks = []
+            self._candidate_hits = 0
         return self.update_config(
             {
                 "mode": cfg["mode"],
                 "freq": list(cfg["freq"]),
                 "amplification": cfg["amplification"],
+                "auto_tune": keep_auto,
+                "auto_range": list(_PRESET_SEARCH_RANGES.get(name, (0.15, 6.0))),
             }
         )
 
@@ -283,17 +424,17 @@ class _CameraSession:
                 self._want_recording = False
         return self.state()
 
-    def detect_frequencies(self) -> list[dict[str, float]]:
+    def _history_luma(self) -> tuple[list[np.ndarray], float] | None:
         with self._lock:
             frames = list(self._history)
             times = list(self._history_times)
             region = self._config.region
             frame_size = self._frame_size
         if len(frames) < 10 or len(times) < 2:
-            return []
+            return None
         elapsed = times[-1] - times[0]
         if elapsed <= 0:
-            return []
+            return None
         fps = (len(times) - 1) / elapsed
         small = []
         for gray in frames:
@@ -310,10 +451,157 @@ class _CameraSession:
             while max(luma.shape) > 64:
                 luma = cv2.pyrDown(luma)
             small.append(luma)
+        return small, fps
+
+    def detect_frequencies(self) -> list[dict[str, float]]:
+        data = self._history_luma()
+        if data is None:
+            return []
+        small, fps = data
         found = _detect_peaks(small, fps, min_freq=0.15, top=5)
         return [
             {"hz": hz, "bpm": hz * 60, "strength": strength} for hz, strength in found
         ]
+
+    def _update_spectrum(self, now: float) -> None:
+        if now - self._last_spec_time < _SPECTRUM_INTERVAL:
+            return
+        data = self._history_luma()
+        if data is None or len(data[0]) < 20:
+            return
+        self._last_spec_time = now
+        small, fps = data
+        freqs, power = _power_spectrum(small, fps)
+        if len(freqs) < 4:
+            return
+        nyquist = fps / 2
+        with self._lock:
+            active_max = max(hi for _, hi in self._config.active_bands())
+            auto_tune = self._config.auto_tune
+            auto_lo, auto_hi = self._config.auto_range
+            max_bands = self._config.max_bands
+
+        f_lo = 0.15
+        f_hi = min(nyquist, max(8.0, active_max + 1.0))
+        if f_hi <= f_lo:
+            return
+
+        # Median noise floor across usable bins (skipping DC and bin 1 drift).
+        usable = power[2:]
+        pos = usable[usable > 0]
+        noise_med = float(np.median(pos)) if len(pos) else 1.0
+
+        grid = np.linspace(f_lo, f_hi, _SPECTRUM_BINS)
+        binned = np.interp(grid, freqs, power)
+        norm = np.clip(np.log1p(binned / max(noise_med, 1e-12)) / 3.5, 0.0, 1.0)
+        column = [round(v * 255) for v in norm]
+
+        df = float(freqs[1] - freqs[0])
+        peaks_raw: list[tuple[int, float, float]] = []
+        for idx in find_peaks(power)[0]:
+            i = int(idx)
+            if i < 2 or power[i] <= 0:
+                continue
+            hz = _peak_freq(power, i, df)
+            if f_lo <= hz < nyquist:
+                peaks_raw.append((i, hz, float(power[i])))
+        peaks_raw.sort(key=lambda item: item[2], reverse=True)
+        strongest = peaks_raw[0][2] if peaks_raw else 1.0
+        top_peaks = [
+            {"hz": hz, "bpm": hz * 60, "strength": pwr / strongest}
+            for _, hz, pwr in peaks_raw[:5]
+        ]
+
+        # All peaks inside the auto-honing search range, strongest first.
+        in_range = [
+            (hz, pwr)
+            for _, hz, pwr in peaks_raw
+            if auto_lo <= hz <= min(auto_hi, nyquist - 0.15)
+        ]
+        denom = max(noise_med, 1e-12)
+        snr = (in_range[0][1] / denom) if in_range else 0.0
+
+        # Pick up to `max_bands` distinct strong peaks (skip peaks already covered by another).
+        strong_peaks: list[float] = []
+        for hz, pwr in in_range:
+            if pwr / denom < _AUTO_SNR_MIN:
+                break
+            if any(abs(hz - p) < max(0.2, p * 0.25) for p in strong_peaks):
+                continue
+            strong_peaks.append(hz)
+            if len(strong_peaks) >= max_bands:
+                break
+        strong_peaks.sort()
+
+        with self._lock:
+            self._spec_range = (f_lo, round(f_hi, 2))
+            self._spec_seq += 1
+            self._spec_columns.append((self._spec_seq, column))
+            self._peaks = top_peaks
+            self._snr = snr
+
+            if not auto_tune or not in_range:
+                return
+            if strong_peaks:
+                self._weak_ticks = 0
+                was_locked = bool(self._locked_peaks)
+                if not was_locked:
+                    self._locked_peaks = list(strong_peaks)
+                elif len(strong_peaks) == len(self._locked_peaks) and all(
+                    abs(a - b) / max(b, 0.2) < 0.35
+                    for a, b in zip(strong_peaks, self._locked_peaks, strict=True)
+                ):
+                    self._locked_peaks = [
+                        0.7 * old + 0.3 * new
+                        for old, new in zip(
+                            self._locked_peaks, strong_peaks, strict=True
+                        )
+                    ]
+                    self._candidate_peaks = []
+                    self._candidate_hits = 0
+                else:
+                    # Require two consecutive matching ticks before adding/switching bands.
+                    same_cand = len(strong_peaks) == len(self._candidate_peaks) and all(
+                        abs(a - b) / max(b, 0.2) < 0.2
+                        for a, b in zip(
+                            strong_peaks, self._candidate_peaks, strict=True
+                        )
+                    )
+                    if same_cand:
+                        self._candidate_hits += 1
+                    else:
+                        self._candidate_peaks = list(strong_peaks)
+                        self._candidate_hits = 1
+                    if self._candidate_hits >= 2:
+                        self._locked_peaks = list(strong_peaks)
+                        self._candidate_peaks = []
+                        self._candidate_hits = 0
+
+                self._locked_hz = self._locked_peaks[0]
+                raw_bands: list[tuple[float, float]] = []
+                for hz in self._locked_peaks:
+                    half = max(0.12, hz * 0.18)
+                    lo = round(max(0.10, hz - half), 2)
+                    hi = round(min(nyquist - 0.15, hz + half), 2)
+                    if lo < hi:
+                        raw_bands.append((lo, hi))
+                if raw_bands:
+                    merged = merge_bands(raw_bands)
+                    cur = self._config.active_bands()
+                    moved = len(merged) != len(cur) or any(
+                        abs(a[0] - b[0]) >= 0.08 or abs(a[1] - b[1]) >= 0.08
+                        for a, b in zip(merged, cur, strict=True)
+                    )
+                    if not was_locked or moved:
+                        self._config.bands = merged
+                        self._config.freq = merged[0]
+                        self._config_version += 1
+            elif snr < 2.0 and self._locked_peaks:
+                self._weak_ticks += 1
+                if self._weak_ticks >= 4:
+                    self._locked_hz = None
+                    self._locked_peaks = []
+                    self._weak_ticks = 0
 
     def next_jpeg(
         self, last_seq: int, timeout: float = 1.0
@@ -338,23 +626,26 @@ class _CameraSession:
     def _build_magnifier(
         self, cfg: _LiveConfig, fps: float
     ) -> tuple[Magnifier | None, str | None]:
-        if cfg.freq[1] >= fps / 2:
+        active = cfg.active_bands()
+        hi_max = max(hi for _, hi in active)
+        if hi_max >= fps / 2:
             return None, (
-                f"High frequency ({cfg.freq[1]:g} Hz) must be below half the camera "
+                f"High frequency ({hi_max:g} Hz) must be below half the camera "
                 f"rate ({fps / 2:.1f} Hz at {fps:.1f} fps)"
             )
-        options: dict[str, Any] = {"order": cfg.order}
+        options: dict[str, Any] = {"order": cfg.order, "bands": active}
         if cfg.mode == "color":
             options["level"] = cfg.level
             options["chroma_attenuation"] = cfg.chroma_attenuation
         else:
-            options["sigma"] = cfg.sigma
+            options["sigma"] = max(cfg.sigma, 3.0) if cfg.denoise else cfg.sigma
+            options["noise_floor"] = 0.015 if cfg.denoise else 0.0
             if cfg.levels is not None:
                 options["levels"] = cfg.levels
         try:
             mag = Magnifier(
                 fps,
-                cfg.freq,
+                active[0],
                 cfg.amplification,
                 cfg.mode,
                 stabilize=cfg.stabilize,
@@ -441,6 +732,9 @@ class _CameraSession:
                         with self._lock:
                             self._history.clear()
                             self._history_times.clear()
+                            self._spec_columns.clear()
+                            self._locked_hz = None
+                            self._dark_hint = None
                     else:
                         with self._lock:
                             self._config.camera = active_camera
@@ -455,13 +749,16 @@ class _CameraSession:
                 now = time.perf_counter()
                 h, w = frame.shape[:2]
 
-                # Save a tiny grayscale copy for on-demand "Detect frequencies".
+                # Save a tiny grayscale copy for live spectrogram and frequency honing.
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 hist_scale = _HISTORY_MAX_SIDE / max(w, h)
                 if hist_scale < 1:
                     gray = cv2.resize(
                         gray,
-                        (max(1, round(w * hist_scale)), max(1, round(h * hist_scale))),
+                        (
+                            max(1, round(w * hist_scale)),
+                            max(1, round(h * hist_scale)),
+                        ),
                         interpolation=cv2.INTER_AREA,
                     )
 
@@ -493,6 +790,13 @@ class _CameraSession:
                     if measured_fps > 0:
                         self._fps = measured_fps
 
+                if warmup > 10 and measured_fps > 0:
+                    self._update_spectrum(now)
+                    # Re-read version/cfg in case auto-tune honed the frequency band.
+                    with self._lock:
+                        version = self._config_version
+                        cfg = _LiveConfig(**self._config.__dict__)
+
                 out = frame
                 if warmup > 10 and measured_fps > 0:
                     fps_drifted = (
@@ -506,8 +810,13 @@ class _CameraSession:
                         with self._lock:
                             self._warning = warning
                     if mag is not None:
+                        feed = (
+                            cv2.GaussianBlur(frame, (3, 3), 0.7)
+                            if cfg.denoise
+                            else frame
+                        )
                         try:
-                            out = mag(frame)
+                            out = mag(feed)
                         except ValueError as error:
                             mag = None
                             with self._lock:
@@ -565,7 +874,8 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
             return data
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             if path == "/":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -574,6 +884,10 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(html_bytes)
             elif path == "/api/state":
                 self._send_json(session.state())
+            elif path == "/api/spectrum":
+                qs = parse_qs(parsed.query)
+                since = int(qs.get("since", ["0"])[0])
+                self._send_json(session.spectrum(since=since))
             elif path == "/stream":
                 self.send_response(HTTPStatus.OK)
                 self.send_header(
@@ -625,24 +939,105 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def _macos_cameras() -> list[tuple[int, str, str]]:
+    """Return [(index, localized_name, device_type), ...] in OpenCV's AVFoundation order."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        objc_path = ctypes.util.find_library("objc")
+        if not objc_path:
+            return []
+        objc = ctypes.cdll.LoadLibrary(objc_path)
+        avf = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
+        )
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        def msg(obj, sel, *args, restype=ctypes.c_void_p, argtypes=()):
+            fn = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p, *argtypes)(
+                ("objc_msgSend", objc)
+            )
+            return fn(obj, objc.sel_registerName(sel.encode()), *args)
+
+        def from_nsstr(ptr: int | None) -> str:
+            if not ptr:
+                return ""
+            raw = msg(ptr, "UTF8String", restype=ctypes.c_char_p)
+            return raw.decode("utf-8", errors="replace") if raw else ""
+
+        av_cls = objc.objc_getClass(b"AVCaptureDevice")
+        # Match OpenCV cap_avfoundation_mac.mm: video devices followed by muxed devices.
+        devices: list[tuple[int, str, str]] = []
+        for sym_name in ("AVMediaTypeVideo", "AVMediaTypeMuxed"):
+            media_type = ctypes.c_void_p.in_dll(avf, sym_name).value
+            arr = msg(
+                av_cls,
+                "devicesWithMediaType:",
+                media_type,
+                argtypes=(ctypes.c_void_p,),
+            )
+            if not arr:
+                continue
+            count = msg(arr, "count", restype=ctypes.c_ulong)
+            for i in range(count):
+                dev = msg(arr, "objectAtIndex:", i, argtypes=(ctypes.c_ulong,))
+                name = from_nsstr(msg(dev, "localizedName"))
+                dtype = from_nsstr(msg(dev, "deviceType"))
+                devices.append((len(devices), name, dtype))
+    except (OSError, AttributeError, ValueError):
+        return []
+    return devices
+
+
+def _pick_default_camera(devices: list[tuple[int, str, str]]) -> int:
+    """Prefer a built-in camera (avoiding iPhone Continuity / Desk View cameras) when available."""
+    for idx, name, dtype in devices:
+        low_name = name.lower()
+        if "desk view" in low_name or "continuity" in dtype.lower():
+            continue
+        if "builtin" in dtype.lower():
+            return idx
+    for idx, name, dtype in devices:
+        low_name = name.lower()
+        if "iphone" not in low_name and "continuity" not in dtype.lower():
+            return idx
+    return 0
+
+
+def default_camera() -> int:
+    """Best default camera index (prefers built-in camera over iPhone Continuity on macOS)."""
+    return _pick_default_camera(_macos_cameras())
+
+
+def _list_cameras() -> list[dict[str, Any]]:
+    return [{"index": idx, "name": name} for idx, name, _ in _macos_cameras()]
+
+
 def magnify_camera(
     freq: tuple[float, float] = (0.4, 3.0),
     amplification: float | None = None,
     mode: Mode = "motion",
     *,
-    camera: int = 0,
+    camera: int | None = None,
     output: str | Path | None = None,
     max_width: int = _MAX_WIDTH,
     port: int = 0,
     open_browser: bool = True,
     on_ready: Callable[[str], object] | None = None,
+    auto_tune: bool = True,
+    denoise: bool = True,
     **options,
 ) -> int:
     """Launch a real-time browser UI for live webcam magnification.
 
     Works on macOS, Windows, and Linux — including with `opencv-python-headless`.
-    Adjust frequency band, amplification, mode, presets, stabilization, side-by-side,
-    ROI box, live frequency detection, and recording in real time. Returns frames processed.
+    When `camera` is None, prefers the built-in camera (skipping iPhone Continuity Camera
+    on macOS). Shows a live waterfall spectrogram, automatically hones onto up to three
+    strong repeating rhythms (`auto_tune`), suppresses flat-background webcam noise
+    (`denoise`), and supports live ROI selection and recording. Returns frames processed.
     """
     if not 0 < freq[0] < freq[1]:
         raise ValueError(
@@ -660,6 +1055,10 @@ def magnify_camera(
         if out_path.is_dir() or not out_path.parent.is_dir():
             raise OSError(f"can't write video: {out_path}")
 
+    resolved_camera = default_camera() if camera is None else camera
+    if resolved_camera < 0:
+        raise ValueError(f"camera index must be non-negative, got {resolved_camera}")
+
     default_amp = 50.0 if mode == "color" else 20.0
     config = _LiveConfig(
         freq=freq,
@@ -675,15 +1074,17 @@ def magnify_camera(
         stabilize=bool(options.get("stabilize", False)),
         side_by_side=bool(options.get("side_by_side", False)),
         region=_validate_region(options["region"]) if options.get("region") else None,
-        camera=camera,
+        auto_tune=auto_tune,
+        denoise=denoise,
+        camera=resolved_camera,
         max_width=max_width,
     )
 
-    capture = cv2.VideoCapture(camera)
+    capture = cv2.VideoCapture(resolved_camera)
     if not capture.isOpened():
         capture.release()
         raise OSError(
-            f"can't open camera {camera}: check that it is connected, not in use, "
+            f"can't open camera {resolved_camera}: check that it is connected, not in use, "
             "and that this program is allowed to use it"
         )
 

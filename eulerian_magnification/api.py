@@ -316,18 +316,13 @@ def _peak_freq(power: np.ndarray, i: int, df: float) -> float:
     return i * df
 
 
-def _detect_peaks(
+def _power_spectrum(
     small: list[np.ndarray],
     fps: float,
-    min_freq: float = 0.15,
-    top: int = 5,
-) -> list[tuple[float, float]]:
-    """Find strongest repeating frequencies from a sequence of downsampled float32 luma frames."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Detrended, Hann-windowed temporal power spectrum summed across all pixels."""
     if len(small) < 2:
         raise ValueError(f"need at least 2 frames, got {len(small)}")
-
-    # Power spectrum of every (downsampled) pixel over time, summed: catches motion at
-    # edges as well as overall brightness changes.
     pixels = np.stack(small).reshape(len(small), -1)
     # Subtracting a constant only changes DC and makes static pixels exactly zero.
     pixels -= pixels[0].copy()
@@ -335,8 +330,21 @@ def _detect_peaks(
     pixels *= np.hanning(len(pixels)).astype(np.float32)[:, None]
     power = (np.abs(scipy.fft.rfft(pixels, axis=0)) ** 2).sum(1)
     power[0] = 0
-    df = fps / len(pixels)
-    nyquist = fps / 2
+    freqs = scipy.fft.rfftfreq(len(pixels), 1 / fps)
+    return freqs, power
+
+
+def _detect_peaks(
+    small: list[np.ndarray],
+    fps: float,
+    min_freq: float = 0.15,
+    top: int = 5,
+    max_freq: float | None = None,
+) -> list[tuple[float, float]]:
+    """Find strongest repeating frequencies from a sequence of downsampled float32 luma frames."""
+    freqs, power = _power_spectrum(small, fps)
+    df = float(freqs[1] - freqs[0]) if len(freqs) > 1 else fps / len(small)
+    ceiling = fps / 2 if max_freq is None else min(fps / 2, max_freq)
 
     # Bin 0 is DC and bin 1 is one cycle in the whole video (drift, not a rhythm).
     peaks = []
@@ -345,7 +353,7 @@ def _detect_peaks(
         if i < 2 or power[i] <= 0:
             continue
         hz = _peak_freq(power, i, df)
-        if min_freq <= hz < nyquist:
+        if min_freq <= hz < ceiling:
             peaks.append((i, hz))
     peaks.sort(key=lambda pair: power[pair[0]], reverse=True)
     if not peaks:

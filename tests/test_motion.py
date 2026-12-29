@@ -109,3 +109,29 @@ def test_motion_near_left_border_does_not_wrap_to_right_border():
     out = np.stack(list(magnify_motion(frames, FPS, 0.5, 2.0, amplification=20)))
     inp = np.stack(frames)
     assert np.abs(out[20:, :, -4:].astype(int) - inp[20:, :, -4:]).max() <= 1
+
+
+def test_noise_floor_suppresses_background_shimmer_while_keeping_motion():
+    rng = np.random.default_rng(7)
+    noisy = [
+        np.clip(f.astype(float) + rng.normal(0, 3.0, f.shape), 0, 255)
+        .round()
+        .astype(np.uint8)
+        for f in wobbling_blob(1.0)
+    ]
+    inp = np.stack(noisy)
+    raw = np.stack(list(magnify_motion(noisy, FPS, 0.5, 2.0, amplification=20)))
+    clean = np.stack(
+        list(magnify_motion(noisy, FPS, 0.5, 2.0, amplification=20, noise_floor=0.015))
+    )
+    shimmer_raw = np.abs(raw[40:, :24, :24].astype(float) - inp[40:, :24, :24]).mean()
+    shimmer_clean = np.abs(
+        clean[40:, :24, :24].astype(float) - inp[40:, :24, :24]
+    ).mean()
+    assert shimmer_raw > 1.0
+    assert shimmer_clean < 0.1 * shimmer_raw
+    assert motion_amplitude(clean, 1.0) > 3 * motion_amplitude(noisy, 1.0)
+
+    for bad in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="noise_floor must be"):
+            magnify_motion([], FPS, 0.5, 2.0, noise_floor=bad)

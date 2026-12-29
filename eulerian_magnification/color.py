@@ -6,12 +6,12 @@ blurred, downsampled copy of the video over time and adding it back.
 http://people.csail.mit.edu/mrub/papers/vidmag.pdf
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 
 import cv2
 import numpy as np
 
-from eulerian_magnification.filters import Bandpass
+from eulerian_magnification.filters import make_bandpass
 
 # NTSC YIQ: Y is brightness, I and Q are color. Columns ordered B, G, R to match OpenCV.
 _BGR_TO_YIQ = np.array(
@@ -47,13 +47,16 @@ def magnify_color(
     level: int = 4,
     chroma_attenuation: float = 1,
     order: int = 1,
+    bands: Sequence[tuple[float, float]] | None = None,
 ) -> Iterator[np.ndarray]:
     """Amplify small color changes. uint8 BGR frames in and out.
 
     `level` sets how much to blur (each level halves the resolution);
     `chroma_attenuation` scales the color part of the change (0 = brightness only).
+    Pass `bands` to amplify multiple disjoint frequency bands simultaneously.
     """
-    bandpass = Bandpass(fps, freq_min, freq_max, order)
+    active = list(bands) if bands is not None else [(freq_min, freq_max)]
+    bandpass = make_bandpass(fps, active, order)
     if level < 0:
         raise ValueError(f"level must be non-negative, got {level}")
 

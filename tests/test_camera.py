@@ -21,7 +21,7 @@ class FakeCamera:
         opened=True,
         shape=(720, 1280, 3),
         backend="AVFOUNDATION",
-        flicker_hz: float | None = None,
+        flicker_hz: float | tuple[float, ...] | None = None,
     ):
         self.left, self.opened, self.shape = frames, opened, shape
         self.now, self.released = 0.0, False
@@ -47,9 +47,13 @@ class FakeCamera:
         self.now += 1 / 30
         val = 100
         if self.flicker_hz is not None:
-            val = round(
-                120 + 25 * np.sin(2 * np.pi * self.flicker_hz * self.frame_idx / 30)
+            freqs = (
+                (self.flicker_hz,)
+                if isinstance(self.flicker_hz, int | float)
+                else self.flicker_hz
             )
+            wave = sum(np.sin(2 * np.pi * f * self.frame_idx / 30) for f in freqs)
+            val = round(120 + (25 / len(freqs)) * wave)
         self.frame_idx += 1
         time.sleep(0.002)
         return True, np.full(self.shape, val, np.uint8)
@@ -155,10 +159,18 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
 
         _, st = _http_json(
             f"{url}api/config",
-            {"region": [100, 60, 200, 120], "side_by_side": False, "stabilize": True},
+            {
+                "region": [100, 60, 200, 120],
+                "side_by_side": False,
+                "stabilize": True,
+                "levels": 3,
+                "max_width": 480,
+            },
         )
         assert st["region"] == [100, 60, 200, 120]
         assert st["stabilize"] is True
+        assert st["levels"] == 3
+        assert st["max_width"] == 480
 
         # High frequency above Nyquist produces a warning instead of crashing.
         _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
@@ -190,13 +202,68 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
 def test_live_detect_frequencies(monkeypatch):
     camera = FakeCamera(shape=(128, 128, 3), flicker_hz=1.5)
     url, thread, _, _ = _run_live(
-        monkeypatch, camera, (0.5, 3.0), mode="color", open_browser=False
+        monkeypatch, camera, (0.4, 4.0), mode="color", open_browser=False
     )
     try:
         _wait_for_frames(url, 90)
         _, payload = _http_json(f"{url}api/detect", {})
         assert payload["peaks"]
         assert payload["peaks"][0]["hz"] == pytest.approx(1.5, abs=0.1)
+
+        # Spectrogram endpoint returns columns and supports incremental `?since=`.
+        _, spec = _http_json(f"{url}api/spectrum")
+        assert spec["seq"] >= 1
+        assert spec["columns"]
+        assert len(spec["columns"][-1]) == spec["bins"]
+        assert spec["locked_hz"] == pytest.approx(1.5, abs=0.15)
+
+        _, inc = _http_json(f"{url}api/spectrum?since={spec['seq']}")
+        assert inc["seq"] >= spec["seq"]
+        assert len(inc["columns"]) < len(spec["columns"]) or len(spec["columns"]) == 1
+
+        # Auto-tune honed the frequency band tightly around 1.5 Hz.
+        _, st = _http_json(f"{url}api/state")
+        assert st["auto_tune"] is True
+        assert st["denoise"] is True
+        assert st["freq"][0] < 1.5 < st["freq"][1]
+        assert st["freq"][1] - st["freq"][0] < 1.0
+
+        # Manually setting freq disables auto_tune so the UI doesn't fight the user.
+        _, st = _http_json(f"{url}api/config", {"freq": [0.5, 3.0], "denoise": False})
+        assert st["auto_tune"] is False
+        assert st["denoise"] is False
+        assert st["freq"] == [0.5, 3.0]
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+
+
+def test_live_multiband_auto_tune_and_manual_bands(monkeypatch):
+    camera = FakeCamera(shape=(128, 128, 3), flicker_hz=(0.9, 3.2))
+    url, thread, _, _ = _run_live(
+        monkeypatch, camera, (0.4, 4.0), mode="color", open_browser=False
+    )
+    try:
+        _wait_for_frames(url, 110)
+        _, st = _http_json(f"{url}api/state")
+        assert len(st["locked_peaks"]) == 2
+        assert st["locked_peaks"][0] == pytest.approx(0.9, abs=0.15)
+        assert st["locked_peaks"][1] == pytest.approx(3.2, abs=0.15)
+        assert len(st["bands"]) == 2
+        assert st["bands"][0][0] < 0.9 < st["bands"][0][1]
+        assert st["bands"][1][0] < 3.2 < st["bands"][1][1]
+        # Dead space around 2.0 Hz between the two bands is NOT passed!
+        assert st["bands"][0][1] < 2.0 < st["bands"][1][0]
+
+        # Manual multi-band override + max_bands update.
+        _, st = _http_json(
+            f"{url}api/config",
+            {"bands": [[0.2, 0.4], [1.0, 1.4]], "max_bands": 2},
+        )
+        assert st["bands"] == [[0.2, 0.4], [1.0, 1.4]]
+        assert st["max_bands"] == 2
+        assert st["auto_tune"] is False
     finally:
         with suppress(Exception):
             _http_json(f"{url}api/stop", {})
@@ -270,6 +337,30 @@ def test_bad_band_is_rejected_before_opening_the_camera(monkeypatch, freq):
     monkeypatch.setattr(cv2, "VideoCapture", lambda _: pytest.fail("camera opened"))
     with pytest.raises(ValueError, match="need 0 < freq_min < freq_max, got"):
         em.magnify_camera(freq)
+
+
+def test_pick_default_camera_prefers_builtin_over_iphone():
+    from eulerian_magnification.camera import _pick_default_camera
+
+    devices = [
+        (0, "Bryce's iPhone 17 Camera", "AVCaptureDeviceTypeContinuityCamera"),
+        (1, "FaceTime HD Camera", "AVCaptureDeviceTypeBuiltInWideAngleCamera"),
+    ]
+    assert _pick_default_camera(devices) == 1
+    assert (
+        _pick_default_camera(
+            [
+                (
+                    0,
+                    "iPhone Desk View Camera",
+                    "AVCaptureDeviceTypeBuiltInWideAngleCamera",
+                ),
+                (1, "FaceTime HD Camera", "AVCaptureDeviceTypeBuiltInWideAngleCamera"),
+            ]
+        )
+        == 1
+    )
+    assert _pick_default_camera([]) == 0
 
 
 def test_camera_validation_and_disconnect(tmp_path, monkeypatch):
