@@ -43,8 +43,8 @@ Try it on MIT's sample clips: [baby.mp4](https://people.csail.mit.edu/mrub/evm/v
     # list the strongest rhythms, here in one area (x y width height)
     eulerian-magnify frequencies face.mp4 --region 200 100 130 80
 
-    # live from a webcam (optionally saved with --output)
-    eulerian-magnify camera --preset baby-breathing
+    # live webcam in a real-time browser UI (sliders, presets, drag-to-select ROI, Detect Hz, record)
+    eulerian-magnify camera
 
 Leave off the output filename to write `<name>_magnified.mp4` beside the input. Output format follows the
 extension: `.mp4` (H.264), `.avi` (Motion JPEG), `.mkv` (lossless FFV1), `.gif` (animated GIF), or `.webm` (VP9).
@@ -113,9 +113,6 @@ you want to magnify.
 subject fill the frame.
 
 **No sound, or the mp4 won't play in a browser.** Install ffmpeg and run it again.
-
-**`camera` can't open a window.** On Linux and Windows, `[opencv]` installs a build without windows:
-`pip uninstall opencv-python-headless`, then `pip install opencv-python`.
 
 **Coming from 0.22?** The old functions are gone; see the
 [release notes](https://github.com/brycedrennan/eulerian-magnification/releases).

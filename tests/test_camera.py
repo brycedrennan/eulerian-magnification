@@ -1,3 +1,10 @@
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from contextlib import suppress
+
 import cv2
 import numpy as np
 import pytest
@@ -9,12 +16,19 @@ class FakeCamera:
     """30 fps camera on a fake clock. Never opens real hardware."""
 
     def __init__(
-        self, frames=1000, opened=True, shape=(720, 1280, 3), backend="AVFOUNDATION"
+        self,
+        frames=5000,
+        opened=True,
+        shape=(720, 1280, 3),
+        backend="AVFOUNDATION",
+        flicker_hz: float | None = None,
     ):
         self.left, self.opened, self.shape = frames, opened, shape
         self.now, self.released = 0.0, False
         self.backend = backend
+        self.flicker_hz = flicker_hz
         self.props: dict[int, float] = {}
+        self.frame_idx = 0
 
     def isOpened(self):
         return self.opened
@@ -31,66 +45,224 @@ class FakeCamera:
             return False, None
         self.left -= 1
         self.now += 1 / 30
-        return True, np.full(self.shape, 100, np.uint8)
+        val = 100
+        if self.flicker_hz is not None:
+            val = round(
+                120 + 25 * np.sin(2 * np.pi * self.flicker_hz * self.frame_idx / 30)
+            )
+        self.frame_idx += 1
+        time.sleep(0.002)
+        return True, np.full(self.shape, val, np.uint8)
 
     def release(self):
         self.released = True
 
 
-@pytest.fixture
-def screen(monkeypatch):
-    """Replaces the window: records frames, and presses a key after `keep` of them."""
+def _http_json(url: str, body: dict | None = None, headers: dict | None = None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    hdrs = {"Content-Type": "application/json"} if data is not None else {}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
 
-    class Screen:
-        keep = 60
-        visible = (1,)
-        frames: list[np.ndarray] = []
-        closed: list[str] = []
 
-        def plug_in(self, camera):
-            monkeypatch.setattr(cv2, "VideoCapture", lambda index: camera)
-            monkeypatch.setattr("time.perf_counter", lambda: camera.now)
-            return camera
+def _read_first_jpeg(stream_url: str) -> np.ndarray:
+    with urllib.request.urlopen(stream_url, timeout=5) as resp:
+        buf = b""
+        while len(buf) < 2_000_000:
+            chunk = resp.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            start = buf.find(b"\xff\xd8")
+            end = buf.find(b"\xff\xd9", start + 2) if start != -1 else -1
+            if start != -1 and end != -1:
+                jpg = np.frombuffer(buf[start : end + 2], np.uint8)
+                decoded = cv2.imdecode(jpg, cv2.IMREAD_COLOR)
+                assert decoded is not None
+                return decoded
+    raise AssertionError("no JPEG frame received from /stream")
 
-    s = Screen()
-    s.frames = []
-    s.closed = []
-    monkeypatch.setenv("DISPLAY", ":0")
-    monkeypatch.setattr(cv2, "currentUIFramework", lambda: "TEST")
-    monkeypatch.setattr(cv2, "imshow", lambda _, frame: s.frames.append(frame))
-    monkeypatch.setattr(
-        cv2, "waitKey", lambda _: ord("q") if len(s.frames) > s.keep else -1
+
+def _run_live(monkeypatch, camera: FakeCamera, *args, **kwargs):
+    """Run magnify_camera in a background thread and wait until its HTTP URL is ready."""
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _index: camera)
+    monkeypatch.setattr("time.perf_counter", lambda: camera.now)
+    opened_urls: list[str] = []
+    monkeypatch.setattr("webbrowser.open", lambda url: opened_urls.append(url) or True)
+
+    ready = threading.Event()
+    url_holder: list[str] = []
+    result: dict[str, object] = {}
+
+    def on_ready(url: str) -> None:
+        url_holder.append(url)
+        ready.set()
+
+    def worker() -> None:
+        try:
+            result["frames"] = em.magnify_camera(*args, on_ready=on_ready, **kwargs)
+        except Exception as err:  # noqa: BLE001
+            result["error"] = err
+            ready.set()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+    assert "error" not in result, result.get("error")
+    return url_holder[0], thread, result, opened_urls
+
+
+def _wait_for_frames(url: str, minimum: int = 20) -> dict:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{url}api/state")
+        if st["frames"] >= minimum and st["fps"]:
+            return st
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {minimum} frames")
+
+
+def test_live_ui_stream_controls_and_stop(monkeypatch):
+    camera = FakeCamera(shape=(720, 1280, 3))
+    url, thread, result, opened = _run_live(
+        monkeypatch, camera, (0.5, 2.0), 5, "color", side_by_side=True
     )
-    monkeypatch.setattr(
-        cv2,
-        "getWindowProperty",
-        lambda *_: s.visible[min(len(s.frames), len(s.visible)) - 1],
+    try:
+        assert opened == [url]
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+        assert "Eulerian Magnification" in html
+        assert "/stream" in html
+
+        st = _wait_for_frames(url, 20)
+        assert st["mode"] == "color"
+        assert st["side_by_side"] is True
+        assert st["frame_size"] == [640, 360]
+
+        frame = _read_first_jpeg(f"{url}stream")
+        assert frame.shape == (360, 1280, 3)
+
+        # Live preset switch + ROI + Nyquist warning + bad patch rejection.
+        _, st = _http_json(f"{url}api/preset", {"name": "breathing"})
+        assert (st["mode"], st["freq"], st["amplification"]) == (
+            "motion",
+            [0.15, 0.5],
+            20,
+        )
+
+        _, st = _http_json(
+            f"{url}api/config",
+            {"region": [100, 60, 200, 120], "side_by_side": False, "stabilize": True},
+        )
+        assert st["region"] == [100, 60, 200, 120]
+        assert st["stabilize"] is True
+
+        # High frequency above Nyquist produces a warning instead of crashing.
+        _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
+        time.sleep(0.05)
+        _, st = _http_json(f"{url}api/state")
+        assert st["warning"] and "below half the camera rate" in st["warning"]
+
+        # Invalid config returns HTTP 400 cleanly.
+        with pytest.raises(urllib.error.HTTPError, match="400"):
+            _http_json(f"{url}api/config", {"freq": [5.0, 1.0]})
+
+        # Cross-origin POST is rejected with 403.
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            _http_json(
+                f"{url}api/stop",
+                {},
+                headers={"Origin": "https://evil.example"},
+            )
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert camera.released
+    assert isinstance(result.get("frames"), int) and result["frames"] >= 20
+
+
+def test_live_detect_frequencies(monkeypatch):
+    camera = FakeCamera(shape=(128, 128, 3), flicker_hz=1.5)
+    url, thread, _, _ = _run_live(
+        monkeypatch, camera, (0.5, 3.0), mode="color", open_browser=False
     )
-    monkeypatch.setattr(cv2, "destroyWindow", lambda name: s.closed.append(name))
-    return s
+    try:
+        _wait_for_frames(url, 90)
+        _, payload = _http_json(f"{url}api/detect", {})
+        assert payload["peaks"]
+        assert payload["peaks"][0]["hz"] == pytest.approx(1.5, abs=0.1)
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("keep", [0, 5, 25, 60])
-def test_runs_until_key(screen, keep):
-    screen.keep = keep
-    camera = screen.plug_in(FakeCamera())
-    assert em.magnify_camera((0.5, 2), 5, "color", side_by_side=True) == keep
-    assert camera.released
-    assert screen.frames[-1].shape == (360, 640 if keep < 10 else 1280, 3)
+def test_portrait_camera_scales_by_longest_side(monkeypatch):
+    camera = FakeCamera(shape=(1280, 720, 3))
+    url, thread, _, _ = _run_live(
+        monkeypatch, camera, (0.5, 2.0), mode="color", open_browser=False
+    )
+    try:
+        st = _wait_for_frames(url, 15)
+        assert st["frame_size"] == [360, 640]
+        frame = _read_first_jpeg(f"{url}stream")
+        assert frame.shape == (640, 360, 3)
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
 
 
-def test_stops_when_window_is_closed(screen):
-    screen.visible = (1, 1, 0)
-    camera = screen.plug_in(FakeCamera())
-    assert em.magnify_camera((0.5, 2)) == 2
-    assert camera.released
+@pytest.mark.parametrize(
+    ("backend", "expected_ae"),
+    [("V4L2", 1.0), ("DSHOW", 0.25), ("AVFOUNDATION", 0.0)],
+)
+def test_locks_exposure_and_wb_after_warmup(monkeypatch, backend, expected_ae):
+    camera = FakeCamera(shape=(128, 128, 3), backend=backend)
+    url, thread, _, _ = _run_live(
+        monkeypatch, camera, (0.5, 2.0), mode="color", open_browser=False
+    )
+    try:
+        _wait_for_frames(url, 15)
+        assert camera.props[cv2.CAP_PROP_AUTO_EXPOSURE] == expected_ae
+        assert camera.props[cv2.CAP_PROP_AUTO_WB] == 0.0
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
 
 
-def test_window_that_never_says_it_is_visible(screen):
-    """OpenCV built with GTK always answers -1."""
-    screen.visible = (-1,)
-    screen.plug_in(FakeCamera())
-    assert em.magnify_camera((0.5, 2), mode="color") == screen.keep
+def test_camera_output_and_max_width(tmp_path, monkeypatch):
+    real_capture = cv2.VideoCapture
+    out = tmp_path / "live.avi"
+    camera = FakeCamera(shape=(720, 1280, 3))
+    url, thread, _, _ = _run_live(
+        monkeypatch,
+        camera,
+        (0.5, 2.0),
+        mode="color",
+        output=out,
+        max_width=320,
+        open_browser=False,
+    )
+    try:
+        _wait_for_frames(url, 25)
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+
+    monkeypatch.setattr(cv2, "VideoCapture", real_capture)
+    _, frames = em.read_video(out)
+    frames = list(frames)
+    assert len(frames) >= 10
+    assert frames[0].shape == (180, 320, 3)
 
 
 @pytest.mark.parametrize("freq", [(3, 1), (-1, -2), (0, 1)])
@@ -100,76 +272,21 @@ def test_bad_band_is_rejected_before_opening_the_camera(monkeypatch, freq):
         em.magnify_camera(freq)
 
 
-def test_uses_measured_frame_rate(screen):
-    """14 Hz fits in the camera's real 30 fps, 16 Hz does not."""
-    screen.plug_in(FakeCamera())
-    assert em.magnify_camera((1, 14), mode="color") == 60
-    screen.frames.clear()
-    screen.plug_in(FakeCamera())
-    with pytest.raises(ValueError, match=r"camera ran at 30\.0 fps.*fps/2 \(15 Hz\)"):
-        em.magnify_camera((1, 16), mode="color")
-
-
-def test_portrait_camera_scales_by_longest_side(screen):
-    screen.keep = 5
-    screen.plug_in(FakeCamera(shape=(1280, 720, 3)))
-    assert em.magnify_camera((0.5, 2), mode="color") == 5
-    assert screen.frames[-1].shape == (640, 360, 3)
-    assert len(screen.closed) == 1
-
-
-def test_camera_problems(screen):
-    screen.plug_in(FakeCamera(opened=False))
-    with pytest.raises(OSError, match="can't open camera 3"):
-        em.magnify_camera((0.5, 2), camera=3)
-    camera = screen.plug_in(FakeCamera(frames=20))
-    with pytest.raises(OSError, match="stopped sending video"):
-        em.magnify_camera((0.5, 2))
-    assert camera.released
-
-
-def test_needs_windows(monkeypatch):
-    def no_camera(_):
-        raise AssertionError("camera was opened")
-
-    monkeypatch.setattr(cv2, "VideoCapture", no_camera)
-    monkeypatch.setattr(cv2, "currentUIFramework", lambda: "")
-    with pytest.raises(OSError, match="pip install opencv-python"):
-        em.magnify_camera((0.5, 2))
-
-    monkeypatch.setattr(cv2, "currentUIFramework", lambda: "GTK3")
-    monkeypatch.setattr("sys.platform", "linux")
-    monkeypatch.delenv("DISPLAY", raising=False)
-    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
-    with pytest.raises(OSError, match="graphical desktop"):
-        em.magnify_camera((0.5, 2))
-
-
-@pytest.mark.parametrize(
-    ("backend", "expected_ae"),
-    [("V4L2", 1.0), ("DSHOW", 0.25), ("AVFOUNDATION", 0.0)],
-)
-def test_locks_exposure_and_wb_after_warmup(screen, backend, expected_ae):
-    screen.keep = 15
-    camera = screen.plug_in(FakeCamera(backend=backend))
-    em.magnify_camera((0.5, 2), mode="color")
-    assert camera.props[cv2.CAP_PROP_AUTO_EXPOSURE] == expected_ae
-    assert camera.props[cv2.CAP_PROP_AUTO_WB] == 0.0
-
-
-def test_camera_output_and_max_width(screen, tmp_path, monkeypatch):
-    real_capture = cv2.VideoCapture
-    screen.keep = 55  # 10 warmup + 30 trial + 15 recorded live frames
-    out = tmp_path / "live.avi"
-    screen.plug_in(FakeCamera(shape=(720, 1280, 3)))
-    assert em.magnify_camera((0.5, 2), mode="color", output=out, max_width=320) == 55
-    monkeypatch.setattr(cv2, "VideoCapture", real_capture)
-    _, frames = em.read_video(out)
-    frames = list(frames)
-    assert len(frames) == 15
-    assert frames[0].shape == (180, 320, 3)
-
+def test_camera_validation_and_disconnect(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="max_width must be positive"):
         em.magnify_camera((0.5, 2), max_width=0)
+    with pytest.raises(ValueError, match="port must be"):
+        em.magnify_camera((0.5, 2), port=70000)
     with pytest.raises(OSError, match="can't write video"):
         em.magnify_camera((0.5, 2), output=tmp_path / "missing" / "out.avi")
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: FakeCamera(opened=False))
+    with pytest.raises(OSError, match="can't open camera 3"):
+        em.magnify_camera((0.5, 2), camera=3, open_browser=False)
+
+    dying = FakeCamera(frames=5, shape=(64, 64, 3))
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: dying)
+    monkeypatch.setattr("time.perf_counter", lambda: dying.now)
+    with pytest.raises(OSError, match="stopped sending video"):
+        em.magnify_camera((0.5, 2), open_browser=False)
+    assert dying.released

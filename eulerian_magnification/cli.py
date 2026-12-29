@@ -285,17 +285,36 @@ def camera(
             "--max-width", help="Downscale cap for live processing (default 640)."
         ),
     ] = None,
+    port: Annotated[
+        int,
+        typer.Option("--port", help="Port for the local web UI (0 = automatic)."),
+    ] = 0,
+    no_browser: Annotated[
+        bool,
+        typer.Option(
+            "--no-browser", help="Print the UI URL without opening a browser."
+        ),
+    ] = False,
 ) -> None:
-    """Show live magnified video from a webcam until a key is pressed."""
+    """Open a real-time browser UI for live webcam magnification."""
     with _plain_messages():
-        resolved_freq, resolved_amp, mode = _resolve_settings(
-            preset, freq, amplification, color
-        )
+        if preset is None and freq is None:
+            resolved_freq: tuple[float, float] = (0.4, 3.0)
+            resolved_amp = amplification
+            mode: Mode = "color" if color else "motion"
+        else:
+            resolved_freq, resolved_amp, mode = _resolve_settings(
+                preset, freq, amplification, color
+            )
         extra: dict[str, Any] = {}
         if output is not None:
             extra["output"] = output
         if max_width is not None:
             extra["max_width"] = max_width
+        if port:
+            extra["port"] = port
+        if no_browser:
+            extra["open_browser"] = False
         magnify_camera(
             resolved_freq,
             resolved_amp,
@@ -303,6 +322,7 @@ def camera(
             side_by_side=side_by_side,
             stabilize=stabilize,
             camera=camera,
+            on_ready=lambda url: typer.echo(f"Live UI: {url} (press Ctrl-C to quit)"),
             **extra,
         )
 

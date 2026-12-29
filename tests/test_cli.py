@@ -83,10 +83,14 @@ def test_warnings_are_plain(monkeypatch):
 
 def test_camera_options(monkeypatch):
     calls = []
-    monkeypatch.setattr(
-        "eulerian_magnification.cli.magnify_camera",
-        lambda *args, **options: calls.append((args, options)),
-    )
+
+    def fake_camera(*args, **options):
+        on_ready = options.pop("on_ready", None)
+        if on_ready is not None:
+            on_ready("http://127.0.0.1:9999/")
+        calls.append((args, options))
+
+    monkeypatch.setattr("eulerian_magnification.cli.magnify_camera", fake_camera)
     args = [
         "camera",
         "--freq",
@@ -98,9 +102,22 @@ def test_camera_options(monkeypatch):
         "--side-by-side",
         "--stabilize",
     ]
-    assert runner.invoke(app, [*args, "--camera", "1"]).exit_code == 0
+    res = runner.invoke(app, [*args, "--camera", "1"])
+    assert res.exit_code == 0
+    assert "http://127.0.0.1:9999/" in res.output
     assert calls == [
         (((1, 2), 9, "color"), {"side_by_side": True, "stabilize": True, "camera": 1})
+    ]
+
+    # Zero-arg `camera` works with sensible defaults.
+    calls.clear()
+    res = runner.invoke(app, ["camera"])
+    assert res.exit_code == 0
+    assert calls == [
+        (
+            ((0.4, 3.0), None, "motion"),
+            {"side_by_side": False, "stabilize": False, "camera": 0},
+        )
     ]
 
 
@@ -242,14 +259,27 @@ def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
     assert float(res.output.split()[0]) == pytest.approx(24.0, abs=0.5)
 
     calls = []
-    monkeypatch.setattr(
-        "eulerian_magnification.cli.magnify_camera",
-        lambda *args, **options: calls.append((args, options)),
-    )
+
+    def fake_camera(*args, **options):
+        options.pop("on_ready", None)
+        calls.append((args, options))
+
+    monkeypatch.setattr("eulerian_magnification.cli.magnify_camera", fake_camera)
     out = tmp_path / "cam.mp4"
     res = runner.invoke(
         app,
-        ["camera", "--preset", "pulse", "--output", str(out), "--max-width", "320"],
+        [
+            "camera",
+            "--preset",
+            "pulse",
+            "--output",
+            str(out),
+            "--max-width",
+            "320",
+            "--port",
+            "8765",
+            "--no-browser",
+        ],
     )
     assert res.exit_code == 0, res.output
     assert calls == [
@@ -261,6 +291,8 @@ def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
                 "camera": 0,
                 "output": out,
                 "max_width": 320,
+                "port": 8765,
+                "open_browser": False,
             },
         )
     ]
