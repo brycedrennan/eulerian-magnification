@@ -407,3 +407,71 @@ def test_ffmpeg_writer_handles_windows_einval_pipe(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
     with pytest.raises(OSError, match="encoder failed"):
         write_video(tmp_path / "out.mp4", 25, [np.zeros((32, 32, 3), np.uint8)] * 2)
+
+
+@needs_ffmpeg
+def test_mkv_is_lossless_even_with_odd_dimensions(tmp_path):
+    path = tmp_path / "lossless.mkv"
+    frames = list(np.random.default_rng(0).integers(0, 256, (8, 33, 47, 3), np.uint8))
+    assert write_video(path, 25, frames) == 8
+    (video,) = probe(path)
+    assert video["codec_name"] == "ffv1"
+    fps, read = read_video(path)
+    assert fps == 25
+    np.testing.assert_array_equal(np.stack(list(read)), np.stack(frames))
+
+
+@needs_ffmpeg
+def test_gif_and_webm_output(tmp_path):
+    frames = list(wobbling_blob(1.0))[:15]
+    src = tmp_path / "src.mp4"
+    tone = tmp_path / "tone.wav"
+    run_ffmpeg("-f", "lavfi", "-i", "sine=duration=1", tone)
+    write_video(src, 25, frames, audio_from=tone)
+
+    gif = tmp_path / "out.gif"
+    assert write_video(gif, 25, frames, audio_from=src) == 15
+    assert gif.read_bytes()[:6] in {b"GIF87a", b"GIF89a"}
+
+    webm = tmp_path / "out.webm"
+    assert write_video(webm, 25, frames, audio_from=src) == 15
+    assert [s["codec_name"] for s in probe(webm)] == ["vp9", "opus"]
+
+
+@pytest.mark.parametrize("suffix", [".gif", ".mkv", ".webm"])
+def test_special_formats_require_ffmpeg(tmp_path, monkeypatch, suffix):
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(OSError, match="requires ffmpeg"):
+        write_video(
+            tmp_path / f"out{suffix}", 25, [np.zeros((32, 32, 3), np.uint8)] * 2
+        )
+
+
+@needs_ffmpeg
+def test_read_and_write_slice_keeps_audio_in_sync(tmp_path):
+    src, dst = tmp_path / "in.mp4", tmp_path / "slice.mp4"
+    flash_and_beep(src)  # flashes and beeps at 1s and 3s
+    fps, frames = read_video(src, start=2.0, duration=2.0)
+    assert write_video(dst, fps, frames, audio_from=src, audio_start=2.0) == 60
+    assert count_frames(src, fps, start=2.0, duration=2.0) == 60
+
+    out_fps, out_frames = read_video(dst)
+    flashes = onsets(np.array([f.mean() for f in out_frames]), out_fps)
+    assert flashes == pytest.approx([1.0], abs=0.07)
+    assert beep_times(dst) == pytest.approx([1.0], abs=0.02)
+
+
+def test_read_video_slice_validation_and_fallback_fps(tmp_path, monkeypatch):
+    path = tmp_path / "in.avi"
+    write_video(path, 25, list(wobbling_blob(1.0))[:20])
+    with pytest.raises(ValueError, match="start must be"):
+        read_video(path, start=-1)
+    with pytest.raises(ValueError, match="duration must be"):
+        read_video(path, duration=0)
+    with pytest.raises(ValueError, match="fps must be"):
+        read_video(path, fallback_fps=0)
+
+    report_frame_rate(monkeypatch, 0, timestamps=False)
+    with pytest.warns(UserWarning, match="assuming 60 frames"):
+        fps, frames = read_video(path, fallback_fps=60)
+    assert (fps, len(list(frames))) == (60, 20)

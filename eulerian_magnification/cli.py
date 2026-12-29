@@ -4,13 +4,13 @@ import warnings
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import cv2
 import typer
 
 from eulerian_magnification import __version__
-from eulerian_magnification.api import find_frequencies, magnify
+from eulerian_magnification.api import PRESETS, Mode, find_frequencies, magnify
 from eulerian_magnification.camera import magnify_camera
 
 app = typer.Typer(
@@ -41,7 +41,15 @@ def main(
 
 Source = Annotated[Path, typer.Argument(exists=True, dir_okay=False)]
 Freq = Annotated[
-    tuple[float, float], typer.Option(help="Band to amplify, in Hz: MIN MAX.")
+    tuple[float, float] | None,
+    typer.Option(help="Band to amplify, in Hz: MIN MAX (optional with --preset)."),
+]
+PresetOption = Annotated[
+    str | None,
+    typer.Option(
+        "--preset",
+        help=f"Starting settings ({', '.join(PRESETS)}). Other flags override it.",
+    ),
 ]
 Amplification = Annotated[
     float | None,
@@ -60,6 +68,60 @@ Stabilize = Annotated[
         "--stabilize", help="Remove camera shake first, for handheld footage."
     ),
 ]
+Region = Annotated[
+    tuple[int, int, int, int] | None,
+    typer.Option(help="Only process X Y WIDTH HEIGHT."),
+]
+FpsOverride = Annotated[
+    float | None,
+    typer.Option(
+        "--fps",
+        help="True recording frame rate (Hz), e.g. for high-speed clips saved in slow motion.",
+    ),
+]
+Start = Annotated[
+    float,
+    typer.Option("--start", help="Start time in seconds."),
+]
+Duration = Annotated[
+    float | None,
+    typer.Option("--duration", help="Length to process, in seconds."),
+]
+
+
+def _resolve_settings(
+    preset: str | None,
+    freq: tuple[float, float] | None,
+    amplification: float | None,
+    color: bool,
+) -> tuple[tuple[float, float], float | None, Mode]:
+    if preset is not None:
+        if preset not in PRESETS:
+            raise ValueError(
+                f"unknown preset {preset!r}; choose from {', '.join(PRESETS)}"
+            )
+        cfg = PRESETS[preset]
+        resolved_freq = freq if freq is not None else cfg["freq"]
+        resolved_amp = (
+            amplification if amplification is not None else cfg["amplification"]
+        )
+        mode: Mode = "color" if (color or cfg["mode"] == "color") else "motion"
+        return resolved_freq, resolved_amp, mode
+    if freq is None:
+        raise ValueError(f"pass --freq MIN MAX or --preset ({', '.join(PRESETS)})")
+    return freq, amplification, "color" if color else "motion"
+
+
+def _default_output(src: Path) -> Path:
+    candidate = src.with_name(f"{src.stem}_magnified.mp4")
+    if not candidate.exists():
+        return candidate
+    index = 2
+    while True:
+        candidate = src.with_name(f"{src.stem}_magnified_{index}.mp4")
+        if not candidate.exists():
+            return candidate
+        index += 1
 
 
 @contextmanager
@@ -94,8 +156,12 @@ def _plain_messages() -> Generator[None]:
 @app.command(name="magnify")
 def magnify_command(
     src: Source,
-    dst: Path,
-    freq: Freq,
+    dst: Annotated[
+        Path | None,
+        typer.Argument(help="Output video path (default: <src>_magnified.mp4)."),
+    ] = None,
+    freq: Freq = None,
+    preset: PresetOption = None,
     amplification: Amplification = None,
     color: Color = False,
     level: Annotated[
@@ -105,16 +171,58 @@ def magnify_command(
             help="Blur level for --color mode (default 4; try 6 if blotchy).",
         ),
     ] = None,
+    chroma_attenuation: Annotated[
+        float | None,
+        typer.Option(
+            "--chroma-attenuation",
+            help="Color scaling for --color mode (default 1; 0 = brightness only).",
+        ),
+    ] = None,
+    levels: Annotated[
+        int | None,
+        typer.Option(
+            "--levels",
+            help="Pyramid levels for motion mode (default chosen from frame size).",
+        ),
+    ] = None,
+    sigma: Annotated[
+        float | None,
+        typer.Option(
+            "--sigma",
+            help="Spatial smoothing for motion mode (default 2).",
+        ),
+    ] = None,
+    order: Annotated[
+        int | None,
+        typer.Option(
+            "--order",
+            help="Temporal Butterworth filter order (default 1).",
+        ),
+    ] = None,
+    region: Region = None,
+    fps: FpsOverride = None,
+    start: Start = 0.0,
+    duration: Duration = None,
     side_by_side: SideBySide = False,
     stabilize: Stabilize = False,
 ) -> None:
-    """Magnify SRC into DST (.avi = Motion JPEG, otherwise H.264; audio is kept).
+    """Magnify SRC into DST (.mp4 = H.264, .avi = MJPEG, .mkv = lossless FFV1, .gif = GIF).
 
-    Without the ffmpeg program there is no audio, and browsers may not play the result.
+    Audio is kept when ffmpeg is installed (except for .gif).
     """
     with _plain_messages():
-        if level is not None and not color:
+        resolved_freq, resolved_amp, mode = _resolve_settings(
+            preset, freq, amplification, color
+        )
+        if level is not None and mode != "color":
             raise ValueError("--level is only used with --color")
+        if chroma_attenuation is not None and mode != "color":
+            raise ValueError("--chroma-attenuation is only used with --color")
+        if levels is not None and mode != "motion":
+            raise ValueError("--levels is only used in motion mode")
+        if sigma is not None and mode != "motion":
+            raise ValueError("--sigma is only used in motion mode")
+        out_path = dst if dst is not None else _default_output(src)
         stack = ExitStack()  # closes the progress bar
 
         def progress(frames, total):
@@ -128,49 +236,81 @@ def magnify_command(
             return stack.enter_context(bar)
 
         with stack:
-            options = {"level": level} if level is not None else {}
+            options: dict[str, Any] = {}
+            if level is not None:
+                options["level"] = level
+            if chroma_attenuation is not None:
+                options["chroma_attenuation"] = chroma_attenuation
+            if levels is not None:
+                options["levels"] = levels
+            if sigma is not None:
+                options["sigma"] = sigma
+            if order is not None:
+                options["order"] = order
+            if region is not None:
+                options["region"] = region
             count = magnify(
                 src,
-                dst,
-                freq,
-                amplification,
-                "color" if color else "motion",
+                out_path,
+                resolved_freq,
+                resolved_amp,
+                mode,
+                fps=fps,
+                start=start,
+                duration=duration,
                 side_by_side=side_by_side,
                 stabilize=stabilize,
                 progress=progress,
                 **options,
             )
-        typer.echo(f"Wrote {count} frames to {dst}")
+        typer.echo(f"Wrote {count} frames to {out_path}")
 
 
 @app.command()
 def camera(
-    freq: Freq,
+    freq: Freq = None,
+    preset: PresetOption = None,
     amplification: Amplification = None,
     color: Color = False,
     side_by_side: SideBySide = False,
     stabilize: Stabilize = False,
     camera: Annotated[int, typer.Option(help="Which camera, counting from 0.")] = 0,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Also save the live magnified video here."),
+    ] = None,
+    max_width: Annotated[
+        int | None,
+        typer.Option(
+            "--max-width", help="Downscale cap for live processing (default 640)."
+        ),
+    ] = None,
 ) -> None:
     """Show live magnified video from a webcam until a key is pressed."""
     with _plain_messages():
+        resolved_freq, resolved_amp, mode = _resolve_settings(
+            preset, freq, amplification, color
+        )
+        extra: dict[str, Any] = {}
+        if output is not None:
+            extra["output"] = output
+        if max_width is not None:
+            extra["max_width"] = max_width
         magnify_camera(
-            freq,
-            amplification,
-            "color" if color else "motion",
+            resolved_freq,
+            resolved_amp,
+            mode,
             side_by_side=side_by_side,
             stabilize=stabilize,
             camera=camera,
+            **extra,
         )
 
 
 @app.command()
 def frequencies(
     src: Source,
-    region: Annotated[
-        tuple[int, int, int, int] | None,
-        typer.Option(help="Only look at X Y WIDTH HEIGHT."),
-    ] = None,
+    region: Region = None,
     min_freq: Annotated[
         float,
         typer.Option("--min-freq", help="Ignore rhythms slower than this (Hz)."),
@@ -179,10 +319,21 @@ def frequencies(
         int,
         typer.Option("--top", min=1, help="Maximum number of peaks to show."),
     ] = 5,
+    fps: FpsOverride = None,
+    start: Start = 0.0,
+    duration: Duration = None,
 ) -> None:
     """List the strongest repeating changes in SRC, to choose --freq."""
     with _plain_messages():
-        found = find_frequencies(src, region, min_freq=min_freq, top=top)
+        found = find_frequencies(
+            src,
+            region,
+            min_freq=min_freq,
+            top=top,
+            fps=fps,
+            start=start,
+            duration=duration,
+        )
         if not found:
             typer.echo("No repeating changes found.", err=True)
         for hz, strength in found:

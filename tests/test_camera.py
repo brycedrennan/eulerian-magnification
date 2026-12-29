@@ -8,12 +8,23 @@ import eulerian_magnification as em
 class FakeCamera:
     """30 fps camera on a fake clock. Never opens real hardware."""
 
-    def __init__(self, frames=1000, opened=True, shape=(720, 1280, 3)):
+    def __init__(
+        self, frames=1000, opened=True, shape=(720, 1280, 3), backend="AVFOUNDATION"
+    ):
         self.left, self.opened, self.shape = frames, opened, shape
         self.now, self.released = 0.0, False
+        self.backend = backend
+        self.props: dict[int, float] = {}
 
     def isOpened(self):
         return self.opened
+
+    def getBackendName(self):
+        return self.backend
+
+    def set(self, prop, value):
+        self.props[prop] = value
+        return True
 
     def read(self):
         if not self.left:
@@ -132,3 +143,33 @@ def test_needs_windows(monkeypatch):
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     with pytest.raises(OSError, match="graphical desktop"):
         em.magnify_camera((0.5, 2))
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_ae"),
+    [("V4L2", 1.0), ("DSHOW", 0.25), ("AVFOUNDATION", 0.0)],
+)
+def test_locks_exposure_and_wb_after_warmup(screen, backend, expected_ae):
+    screen.keep = 15
+    camera = screen.plug_in(FakeCamera(backend=backend))
+    em.magnify_camera((0.5, 2), mode="color")
+    assert camera.props[cv2.CAP_PROP_AUTO_EXPOSURE] == expected_ae
+    assert camera.props[cv2.CAP_PROP_AUTO_WB] == 0.0
+
+
+def test_camera_output_and_max_width(screen, tmp_path, monkeypatch):
+    real_capture = cv2.VideoCapture
+    screen.keep = 55  # 10 warmup + 30 trial + 15 recorded live frames
+    out = tmp_path / "live.avi"
+    screen.plug_in(FakeCamera(shape=(720, 1280, 3)))
+    assert em.magnify_camera((0.5, 2), mode="color", output=out, max_width=320) == 55
+    monkeypatch.setattr(cv2, "VideoCapture", real_capture)
+    _, frames = em.read_video(out)
+    frames = list(frames)
+    assert len(frames) == 15
+    assert frames[0].shape == (180, 320, 3)
+
+    with pytest.raises(ValueError, match="max_width must be positive"):
+        em.magnify_camera((0.5, 2), max_width=0)
+    with pytest.raises(OSError, match="can't write video"):
+        em.magnify_camera((0.5, 2), output=tmp_path / "missing" / "out.avi")

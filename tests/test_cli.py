@@ -149,3 +149,118 @@ def test_progress(tmp_path, monkeypatch, total, terminal):
     assert ("\r\033[KWarning: ffmpeg is" in shown) == terminal
     assert f"\nWrote {FRAMES} frames" in shown
     assert shown.count("\n") == (3 if terminal else 2)
+
+
+def test_presets_default_output_and_extra_options(tmp_path):
+    src = tmp_path / "clip.avi"
+    em.write_video(src, FPS, wobbling_blob(1.0))
+
+    # Default output path without overwriting existing files.
+    r1 = runner.invoke(
+        app,
+        ["magnify", str(src), "--preset", "baby-breathing", "--duration", "1"],
+    )
+    assert r1.exit_code == 0, r1.output
+    first_out = tmp_path / "clip_magnified.mp4"
+    assert first_out.exists()
+
+    r2 = runner.invoke(
+        app,
+        [
+            "magnify",
+            str(src),
+            "--preset",
+            "pulse",
+            "--chroma-attenuation",
+            "0.5",
+            "--order",
+            "2",
+            "--region",
+            "32",
+            "32",
+            "64",
+            "64",
+            "--start",
+            "1",
+            "--duration",
+            "1",
+        ],
+    )
+    assert r2.exit_code == 0, r2.output
+    assert (tmp_path / "clip_magnified_2.mp4").exists()
+
+    # Motion-only options work in motion mode and fail in color mode.
+    dst = tmp_path / "m.avi"
+    r3 = runner.invoke(
+        app,
+        [
+            "magnify",
+            str(src),
+            str(dst),
+            "--freq",
+            "0.5",
+            "2",
+            "--levels",
+            "3",
+            "--sigma",
+            "1.5",
+            "--duration",
+            "0.5",
+        ],
+    )
+    assert r3.exit_code == 0, r3.output
+
+    for bad_args, msg in [
+        (["magnify", str(src)], "pass --freq MIN MAX or --preset"),
+        (["magnify", str(src), "--preset", "nope"], "unknown preset"),
+        (
+            ["magnify", str(src), "--preset", "pulse", "--levels", "3"],
+            "--levels is only used in motion mode",
+        ),
+        (
+            ["magnify", str(src), "--preset", "pulse", "--sigma", "1"],
+            "--sigma is only used in motion mode",
+        ),
+        (
+            ["magnify", str(src), "--freq", "1", "2", "--chroma-attenuation", "0.5"],
+            "--chroma-attenuation is only used with --color",
+        ),
+    ]:
+        res = runner.invoke(app, bad_args)
+        assert res.exit_code == 1
+        assert msg in res.stderr
+
+
+def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
+    src = tmp_path / "in.avi"
+    em.write_video(src, FPS, wobbling_blob(1.2, shift=1))
+    res = runner.invoke(
+        app,
+        ["frequencies", str(src), "--fps", "600", "--start", "0.5", "--duration", "3"],
+    )
+    assert res.exit_code == 0, res.output
+    assert float(res.output.split()[0]) == pytest.approx(24.0, abs=0.5)
+
+    calls = []
+    monkeypatch.setattr(
+        "eulerian_magnification.cli.magnify_camera",
+        lambda *args, **options: calls.append((args, options)),
+    )
+    out = tmp_path / "cam.mp4"
+    res = runner.invoke(
+        app,
+        ["camera", "--preset", "pulse", "--output", str(out), "--max-width", "320"],
+    )
+    assert res.exit_code == 0, res.output
+    assert calls == [
+        (
+            ((0.8, 2.0), 50, "color"),
+            {
+                "side_by_side": False,
+                "stabilize": False,
+                "camera": 0,
+                "output": out,
+                "max_width": 320,
+            },
+        )
+    ]

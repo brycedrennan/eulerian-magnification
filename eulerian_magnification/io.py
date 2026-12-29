@@ -14,23 +14,40 @@ import cv2
 import numpy as np
 
 
-def read_video(path: str | Path) -> tuple[float, Iterator[np.ndarray]]:
+def read_video(
+    path: str | Path,
+    *,
+    start: float = 0.0,
+    duration: float | None = None,
+    fallback_fps: float | None = None,
+) -> tuple[float, Iterator[np.ndarray]]:
     """Open a video. Returns its frame rate and a lazy iterator of uint8 BGR frames.
 
     Frames come at a constant rate: where the file's timestamps are uneven (phones, screen
     recordings), frames are repeated or dropped so that frame `n` is always at `n / fps` seconds.
+    `start` and `duration` (in seconds) slice the playback timeline. `fallback_fps` is used
+    only when the file itself has no usable frame rate or timestamps.
     """
+    if not 0 <= start < math.inf:
+        raise ValueError(f"start must be a non-negative number, got {start}")
+    if duration is not None and not 0 < duration < math.inf:
+        raise ValueError(f"duration must be a positive number, got {duration}")
+    if fallback_fps is not None and not 0 < fallback_fps < math.inf:
+        raise ValueError(f"fps must be a positive number, got {fallback_fps}")
     path = str(path)
     if not Path(path).is_file():
         raise FileNotFoundError(path)
-    fps, has_timestamps = _frame_rate(path)
+    fps, has_timestamps = _frame_rate(path, fallback_fps=fallback_fps)
+    start_frame = round(start * fps)
+    limit = None if duration is None else max(1, round(duration * fps))
     capture = _open(path)
 
     def frames() -> Iterator[np.ndarray]:
-        decoded = count = 0  # frames read, frames yielded
+        decoded = count = yielded = 0  # frames read, CFR timeline index, frames emitted
         previous, previous_t = None, 0.0
+        reached_limit = False
         try:
-            while True:
+            while limit is None or yielded < limit:
                 ok, frame = capture.read()
                 if not ok:
                     break
@@ -52,15 +69,26 @@ def read_video(path: str | Path) -> tuple[float, Iterator[np.ndarray]]:
                         continue
                     if late > 0.75 and previous is not None:
                         for _ in range(round(late)):
-                            yield previous
+                            if count >= start_frame:
+                                yield previous
+                                yielded += 1
+                                if limit is not None and yielded >= limit:
+                                    reached_limit = True
+                                    break
                             count += 1
+                        if reached_limit:
+                            break
                     previous, previous_t = frame, t
-                yield frame
+                if count >= start_frame:
+                    yield frame
+                    yielded += 1
+                    if limit is not None and yielded >= limit:
+                        reached_limit = True
                 count += 1
         finally:
             expected = capture.get(cv2.CAP_PROP_FRAME_COUNT)
             capture.release()
-        if max(decoded, count) < 0.9 * expected:
+        if not reached_limit and max(decoded, count) < 0.9 * expected:
             warnings.warn(
                 f"read only {decoded} of {expected:.0f} frames in {path}: it may be damaged or trimmed",
                 stacklevel=2,
@@ -69,7 +97,13 @@ def read_video(path: str | Path) -> tuple[float, Iterator[np.ndarray]]:
     return fps, frames()
 
 
-def count_frames(path: str | Path, fps: float) -> int | None:
+def count_frames(
+    path: str | Path,
+    fps: float,
+    *,
+    start: float = 0.0,
+    duration: float | None = None,
+) -> int | None:
     """About how many frames `read_video` will give at `fps`, or None if the file doesn't say."""
     capture = _open(str(path))
     count, file_fps = (
@@ -78,8 +112,11 @@ def count_frames(path: str | Path, fps: float) -> int | None:
     capture.release()
     # Some files (webm, raw streams) report zero, negative or not-a-number.
     if not (0 < count < 1e9 and 0 < file_fps < math.inf):
-        return None
-    return max(1, round(count * fps / file_fps))
+        return max(1, round(duration * fps)) if duration is not None else None
+    total = max(0, round(count * fps / file_fps) - round(start * fps))
+    if duration is not None:
+        total = min(total, max(1, round(duration * fps)))
+    return max(1, total)
 
 
 def _open(path: str) -> cv2.VideoCapture:
@@ -96,7 +133,7 @@ def _open(path: str) -> cv2.VideoCapture:
     return capture
 
 
-def _frame_rate(path: str) -> tuple[float, bool]:
+def _frame_rate(path: str, *, fallback_fps: float | None = None) -> tuple[float, bool]:
     """Frame rate, and whether frames have timestamps, checked against the first 100 frames."""
     capture = _open(path)
     fps = capture.get(cv2.CAP_PROP_FPS)
@@ -117,9 +154,12 @@ def _frame_rate(path: str) -> tuple[float, bool]:
         if not 0.95 * rate < fps < 4 * rate:
             fps = round(float(rate), 3)
     if not 0 < fps < math.inf:
-        raise ValueError(
-            f"{path} has no usable frame rate; set one first: ffmpeg -r FPS -i INPUT OUTPUT.mp4"
-        )
+        if fallback_fps is not None:
+            fps = fallback_fps
+        else:
+            raise ValueError(
+                f"{path} has no usable frame rate; set one first: ffmpeg -r FPS -i INPUT OUTPUT.mp4"
+            )
     if len(times) > 1 and not len(steps):
         warnings.warn(
             f"{path} has no timestamps: assuming {fps:g} frames per second",
@@ -133,18 +173,26 @@ def write_video(
     fps: float,
     frames: Iterable[np.ndarray],
     audio_from: str | Path | None = None,
+    *,
+    audio_start: float = 0.0,
 ) -> int:
     """Write uint8 BGR frames as they arrive. Returns the number of frames written.
 
-    `.avi` is Motion JPEG, anything else H.264. The first audio track of the `audio_from` file,
-    if it has one, is added. Without the `ffmpeg` program there is no audio, and mp4 files use
-    an older codec (mp4v) that browsers don't play.
+    Format is chosen from the extension: `.avi` is Motion JPEG, `.mkv` is lossless FFV1,
+    `.gif` is an animated GIF (no audio), `.webm` is VP9, and `.mp4`/other is H.264.
+    The first audio track of `audio_from`, if it has one (and the format supports audio),
+    is added starting at `audio_start` seconds. Without `ffmpeg` there is no audio,
+    `.mkv`/`.gif`/`.webm` aren't supported, and mp4 files fall back to `mp4v`.
 
     `path` is only created or replaced once everything has been written.
     """
     path = Path(path).resolve()
     if not 0 < fps < math.inf:
         raise ValueError(f"fps must be a positive number, got {fps}")
+    if not 0 <= audio_start < math.inf:
+        raise ValueError(
+            f"audio_start must be a non-negative number, got {audio_start}"
+        )
     if path.is_dir() or not path.parent.is_dir():
         raise OSError(f"can't write video: {path}")
     if audio_from and not Path(audio_from).is_file():
@@ -157,7 +205,7 @@ def write_video(
     count = 0
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".eulerian-") as tmp:
         partial = Path(tmp) / path.name
-        with _writer(partial, fps, shape[1::-1], audio_from) as write:
+        with _writer(partial, fps, shape[1::-1], audio_from, audio_start) as write:
             while frame is not None:
                 if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
                     raise ValueError("expected a uint8 BGR frame")
@@ -170,10 +218,19 @@ def write_video(
     return count
 
 
-def _writer(path: Path, fps: float, size: tuple[int, int], audio_from):
-    avi = path.suffix.lower() == ".avi"
+def _writer(
+    path: Path,
+    fps: float,
+    size: tuple[int, int],
+    audio_from,
+    audio_start: float = 0.0,
+):
+    suffix = path.suffix.lower()
     if shutil.which("ffmpeg"):
-        return _ffmpeg_writer(path, fps, size, avi, audio_from)
+        return _ffmpeg_writer(path, fps, size, suffix, audio_from, audio_start)
+    if suffix in {".gif", ".mkv", ".webm"}:
+        raise OSError(f"writing {suffix} requires ffmpeg")
+    avi = suffix == ".avi"
     problems = ["has no audio"] if audio_from else []
     if not avi:
         problems.append("may not play in browsers")
@@ -217,24 +274,58 @@ def _opencv_writer(
 
 @contextmanager
 def _ffmpeg_writer(
-    path: Path, fps: float, size: tuple[int, int], avi: bool, audio_from
+    path: Path,
+    fps: float,
+    size: tuple[int, int],
+    suffix: str,
+    audio_from,
+    audio_start: float = 0.0,
 ) -> Generator[Callable[[np.ndarray], object]]:
     width, height = size
-    # H.264 in browsers needs even dimensions: repeat the last row/column if necessary.
-    right, bottom = (0, 0) if avi else (width % 2, height % 2)
+    # yuv420p codecs need even dimensions: repeat the last row/column if necessary.
+    even = suffix not in {".avi", ".mkv", ".gif"}
+    right, bottom = (width % 2, height % 2) if even else (0, 0)
     command = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "bgr24"]
     command += ["-video_size", f"{width + right}x{height + bottom}"]
     command += ["-framerate", str(fps), "-i", "pipe:0"]
-    if audio_from:
+    if audio_from and suffix != ".gif":
         source = str(Path(audio_from).resolve())
-        command += ["-itsoffset", str(-_video_delay(source)), "-i", source]
+        offset = _video_delay(source) + audio_start
+        command += ["-itsoffset", str(-offset), "-i", source]
         # aresample trims or pads the start so the audio begins exactly with the first frame.
-        command += ["-map", "0:v", "-map", "1:a:0?"]
+        command += ["-map", "0:v", "-map", "1:a:0?", "-shortest"]
         command += ["-af", "aresample=async=1:first_pts=0"]
-        command += ["-c:a", "pcm_s16le"] if avi else ["-c:a", "aac", "-b:a", "192k"]
-    if avi:
+        if suffix in {".avi", ".mkv"}:
+            command += ["-c:a", "pcm_s16le"]
+        elif suffix == ".webm":
+            command += ["-c:a", "libopus", "-b:a", "128k"]
+        else:
+            command += ["-c:a", "aac", "-b:a", "192k"]
+    if suffix == ".avi":
         command += ["-vf", "scale=flags=bicubic+accurate_rnd"]
         command += ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
+    elif suffix == ".mkv":
+        command += ["-c:v", "ffv1", "-pix_fmt", "bgr0"]
+    elif suffix == ".gif":
+        command += [
+            "-vf",
+            "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+            "-loop",
+            "0",
+        ]
+    elif suffix == ".webm":
+        command += ["-vf", "scale=out_color_matrix=bt709:flags=bicubic+accurate_rnd"]
+        command += ["-colorspace", "bt709", "-color_range", "tv"]
+        command += [
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "30",
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]
     else:
         # Say which color matrix was used, or players guess and shift the colors.
         command += ["-vf", "scale=out_color_matrix=bt709:flags=bicubic+accurate_rnd"]

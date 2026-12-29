@@ -25,23 +25,29 @@ Try it on MIT's sample clips: [baby.mp4](https://people.csail.mit.edu/mrub/evm/v
 [face.mp4](https://people.csail.mit.edu/mrub/evm/video/face.mp4),
 [subway.mp4](https://people.csail.mit.edu/mrub/evm/video/subway.mp4).
 
-    # breathing: make movement 20x bigger
+    # breathing: make movement 20x bigger (or use --preset baby-breathing)
     eulerian-magnify magnify baby.mp4 baby_magnified.mp4 --freq 0.4 3 -x 20
 
-    # pulse: make color changes in a face 50x stronger
+    # pulse: make color changes in a face 50x stronger (or use --preset pulse)
     eulerian-magnify magnify face.mp4 face_magnified.mp4 --freq 0.83 1 -x 50 --color
 
-    # original on the left, magnified on the right
-    eulerian-magnify magnify baby.mp4 baby_both.mp4 --freq 0.4 3 --side-by-side
+    # original on the left, magnified on the right, exported as a short GIF
+    eulerian-magnify magnify baby.mp4 baby_both.gif --preset baby-breathing --duration 4 --side-by-side
 
     # handheld footage: remove the camera shake first
     eulerian-magnify magnify subway.mp4 subway_magnified.mp4 --freq 3.6 6.2 -x 8 --stabilize
 
+    # magnify only one area (x y width height), leaving the background untouched
+    eulerian-magnify magnify face.mp4 face_roi.mp4 --preset pulse --region 200 100 130 80
+
     # list the strongest rhythms, here in one area (x y width height)
     eulerian-magnify frequencies face.mp4 --region 200 100 130 80
 
-    # live from a webcam, until you press a key
-    eulerian-magnify camera --freq 0.4 3
+    # live from a webcam (optionally saved with --output)
+    eulerian-magnify camera --preset baby-breathing
+
+Leave off the output filename to write `<name>_magnified.mp4` beside the input. Output format follows the
+extension: `.mp4` (H.264), `.avi` (Motion JPEG), `.mkv` (lossless FFV1), `.gif` (animated GIF), or `.webm` (VP9).
 
 ## Python
 
@@ -55,9 +61,15 @@ Try it on MIT's sample clips: [baby.mp4](https://people.csail.mit.edu/mrub/evm/v
 
     # any stream of frames (uint8, BGR), one at a time
     fps, frames = em.read_video("baby.mp4")
-    em.write_video("out.mp4", fps, em.magnify_frames(frames, fps, freq=(0.4, 3)))
+    em.write_video("out.mp4", fps, em.magnify_frames(frames, fps, freq=(0.4, 3), region=(100, 80, 200, 160)))
+
+    # push one frame at a time (e.g. WebRTC, GUI or server callbacks)
+    mag = em.Magnifier(fps=30, freq=(0.8, 2.0), amplification=50, mode="color")
+    out_frame = mag(frame)
 
 `em.magnify_camera(freq=(0.4, 3))` shows a live webcam, and `em.stabilize_frames(frames)` only removes camera shake.
+Pass `mask` (a 2-D float array in `[0, 1]`) to `magnify_frames` / `Magnifier` for arbitrary shapes, and `start` /
+`duration` to slice clips.
 
 ## Choosing the settings
 
@@ -81,9 +93,9 @@ what you are after, so point `--region` at the right spot.
 **Frame rate sets the limit.** `HIGH` must be below half the frame rate: a 30 fps video can only show rhythms below
 15 Hz. Anything faster is not just missing, it can show up as a false slower one.
 
-**High-speed footage** is usually saved in slow motion, and `--freq` is measured in the file as it plays. Convert with
-*real Hz x playback fps / recording fps*. A guitar string at 82 Hz, filmed at 600 fps and saved at 30 fps, is
-82 x 30 / 600 = 4.1 Hz, so use `--freq 3.6 4.6`.
+**High-speed footage** is usually saved in slow motion. Pass `--fps` with the true recording rate so `--freq` uses
+real Hz while output playback stays in slow motion: for a guitar string at 82 Hz filmed at 600 fps and saved at
+30 fps, use `--fps 600 --freq 72 92`.
 
 **Two modes.** The default magnifies movement by shifting edges
 ([Wadhwa et al. 2014](https://people.csail.mit.edu/nwadhwa/riesz-pyramid/)), which adds little noise. `--color`

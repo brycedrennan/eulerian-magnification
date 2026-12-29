@@ -48,13 +48,23 @@ def riesz(band: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     )
 
 
+def _riesz_reflect(band: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Riesz transform with reflected borders so motion on one edge doesn't wrap to the other."""
+    pad = min(8, min(band.shape) - 1)
+    if pad <= 0:
+        return riesz(band)
+    padded = cv2.copyMakeBorder(band, pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+    rx, ry = riesz(padded)
+    return rx[pad:-pad, pad:-pad], ry[pad:-pad, pad:-pad]
+
+
 class _Level:
     """Phase tracking state for one pyramid level."""
 
     def __init__(
         self, band: np.ndarray, fps: float, freq_min: float, freq_max: float, order: int
     ):
-        self.prev = (band, *riesz(band))
+        self.prev = (band, *_riesz_reflect(band))
         self.phase_cos = np.zeros_like(band)
         self.phase_sin = np.zeros_like(band)
         self.filter_cos = Bandpass(fps, freq_min, freq_max, order)
@@ -63,7 +73,7 @@ class _Level:
     def magnify(
         self, band: np.ndarray, amplification: float, sigma: float
     ) -> np.ndarray:
-        r, x, y = band, *riesz(band)
+        r, x, y = band, *_riesz_reflect(band)
         pr, px, py = self.prev
         self.prev = (r, x, y)
 

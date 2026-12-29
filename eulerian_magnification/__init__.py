@@ -3,7 +3,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 try:
-    from .api import find_frequencies, magnify, magnify_frames
+    from .api import PRESETS, Magnifier, find_frequencies, magnify, magnify_frames
     from .camera import magnify_camera
     from .io import read_video, write_video
     from .stabilize import stabilize_frames
@@ -16,6 +16,8 @@ except ModuleNotFoundError as error:
     raise ImportError(_message, name="cv2") from None
 
 __all__ = [
+    "PRESETS",
+    "Magnifier",
     "find_frequencies",
     "magnify",
     "magnify_camera",

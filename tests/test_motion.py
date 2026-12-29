@@ -92,3 +92,20 @@ def test_riesz_kernel_cache_is_bounded():
     from eulerian_magnification.motion import _riesz_kernels
 
     assert _riesz_kernels.cache_info().maxsize == 64
+
+
+def test_motion_near_left_border_does_not_wrap_to_right_border():
+    """Unpadded FFT Riesz leaks oscillating edges across opposite borders."""
+    x = np.arange(W)
+    frames = []
+    for t in range(60):
+        img = np.full((H, W, 3), 120, np.uint8)
+        shift = 0.8 * np.sin(2 * np.pi * 1.0 * t / FPS)
+        edge = np.clip(120 + 80 * np.tanh((x[:12] - (2 + shift)) / 1.5), 0, 255)
+        img[:, :12, :] = edge[None, :, None].astype(np.uint8)
+        img[:, W - 4 :, :] = 220  # completely static sharp edge on opposite border
+        frames.append(img)
+
+    out = np.stack(list(magnify_motion(frames, FPS, 0.5, 2.0, amplification=20)))
+    inp = np.stack(frames)
+    assert np.abs(out[20:, :, -4:].astype(int) - inp[20:, :, -4:]).max() <= 1
