@@ -612,3 +612,81 @@ def test_idle_startup_reolink_discovery_connect_and_disconnect(monkeypatch):
             _http_json(f"{url}api/stop", {})
         thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_redact_source_handles_invalid_ports_special_passwords_and_query_secrets():
+    from eulerian_magnification.camera import _redact_source
+
+    assert _redact_source(0) == "0"
+    assert (
+        _redact_source("rtsp://admin:p#ss?word@192.168.1.10:554/h264Preview_01_main")
+        == "rtsp://***@192.168.1.10:554/h264Preview_01_main"
+    )
+    assert (
+        _redact_source("rtsp://admin:secret@192.168.1.10:badport/stream")
+        == "rtsp://***@192.168.1.10:badport/stream"
+    )
+    assert (
+        _redact_source(
+            "http://192.168.1.10/flv?port=1935&user=admin&password=secret&token=abc"
+        )
+        == "http://192.168.1.10/flv?port=1935&user=***&password=***&token=***"
+    )
+
+
+def test_security_headers_and_live_mode_state_invariants(monkeypatch):
+    camera = FakeCamera(shape=(720, 1280, 3))
+    url, thread, _, _ = _run_live(
+        monkeypatch, camera, (0.4, 3.0), mode="motion", open_browser=False
+    )
+    try:
+        _wait_for_frames(url, 20)
+
+        # DNS rebinding Host header is rejected with 403 on GET and POST.
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            _http_json(f"{url}api/state", headers={"Host": "evil.example:9999"})
+        # Cross-port localhost Origin is rejected with 403.
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            _http_json(
+                f"{url}api/config",
+                {"paused": True},
+                headers={"Origin": "http://localhost:3000"},
+            )
+        # Cross-site Sec-Fetch-Site is rejected with 403 even on GET.
+        with pytest.raises(urllib.error.HTTPError, match="403"):
+            _http_json(f"{url}api/state", headers={"Sec-Fetch-Site": "cross-site"})
+
+        # Baby Monitor + resolution switch (640p -> 480p) never crashes _run().
+        _, st = _http_json(f"{url}api/preset", {"name": "baby-breathing"})
+        assert st["baby_track"] is True
+        _wait_for_frames(url, st["frames"] + 25)
+        _, st = _http_json(f"{url}api/config", {"max_width": 480})
+        _wait_for_frames(url, st["frames"] + 10)
+
+        # Dragging an ROI during baby_track disables baby_track and accepts the region/zoom.
+        _, st = _http_json(
+            f"{url}api/config", {"region": [40, 40, 120, 90], "zoom_roi": False}
+        )
+        assert st["baby_track"] is False
+        assert st["region"] == [40, 40, 120, 90]
+
+        # Vitals -> Baby disables vitals cleanly.
+        _, st = _http_json(f"{url}api/preset", {"name": "vitals"})
+        assert st["vitals"] is True
+        _, st = _http_json(f"{url}api/config", {"baby_track": True})
+        assert st["vitals"] is False
+
+        # Pausing then stopping and reconnecting unpauses cleanly and resumes streaming.
+        _, st = _http_json(f"{url}api/config", {"paused": True})
+        assert st["paused"] is True
+        _, st = _http_json(f"{url}api/config", {"camera": None})
+        assert st["paused"] is False
+        assert st["camera_active"] is False
+        _, st = _http_json(f"{url}api/config", {"camera": 0})
+        assert st["paused"] is False
+        _wait_for_frames(url, st["frames"] + 15)
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+    assert not thread.is_alive()

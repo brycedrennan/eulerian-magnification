@@ -475,3 +475,21 @@ def test_read_video_slice_validation_and_fallback_fps(tmp_path, monkeypatch):
     with pytest.warns(UserWarning, match="assuming 60 frames"):
         fps, frames = read_video(path, fallback_fps=60)
     assert (fps, len(list(frames))) == (60, 20)
+
+
+@needs_ffmpeg
+def test_write_video_keeps_all_frames_when_audio_is_shorter(tmp_path):
+    tone = tmp_path / "short.wav"
+    run_ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", tone)
+    frames = [np.full((64, 64, 3), i % 256, np.uint8) for i in range(60)]
+    dst = tmp_path / "out.mp4"
+    # 2.0s video with 0.4s audio: apad ensures -shortest ends at video EOF, not 0.4s.
+    assert write_video(dst, 30, frames, audio_from=tone) == 60
+    _, read_back = read_video(dst)
+    assert len(list(read_back)) == 60
+
+    # Even when audio_start is past the end of the audio track, all video frames are written.
+    dst2 = tmp_path / "out_past.mp4"
+    assert write_video(dst2, 30, frames, audio_from=tone, audio_start=1.0) == 60
+    _, read_back2 = read_video(dst2)
+    assert len(list(read_back2)) == 60

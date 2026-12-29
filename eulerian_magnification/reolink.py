@@ -40,6 +40,17 @@ class ReolinkChannel:
         }
 
 
+def _as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent 301/302 HTTP->HTTPS redirects from converting POST into bodyless GET."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(newurl, code, msg, headers, fp)
+
+
 def _normalize_host(raw: str) -> tuple[list[str], str]:
     """Return `(candidate_base_urls, rtsp_host)` from an IP, hostname, or full web URL."""
     text = raw.strip()
@@ -56,7 +67,11 @@ def _normalize_host(raw: str) -> tuple[list[str], str]:
         netloc = f"[{host}]" if ":" in host else host
         port_part = f":{parsed.port}" if parsed.port else ""
         other = "https" if scheme == "http" else "http"
-        return [f"{scheme}://{netloc}{port_part}", f"{other}://{netloc}"], netloc
+        alt_port = port_part if parsed.port not in (None, 80, 443) else ""
+        return [
+            f"{scheme}://{netloc}{port_part}",
+            f"{other}://{netloc}{alt_port}",
+        ], netloc
     # Plain IP / host (optionally host:port).
     parsed = urlsplit(f"http://{text}")
     host = parsed.hostname or ""
@@ -66,7 +81,8 @@ def _normalize_host(raw: str) -> tuple[list[str], str]:
     port_part = f":{parsed.port}" if parsed.port else ""
     if parsed.port == 443:
         return [f"https://{netloc}{port_part}", f"http://{netloc}"], netloc
-    return [f"http://{netloc}{port_part}", f"https://{netloc}"], netloc
+    alt_port = port_part if parsed.port not in (None, 80, 443) else ""
+    return [f"http://{netloc}{port_part}", f"https://{netloc}{alt_port}"], netloc
 
 
 def _post_cgi(
@@ -90,8 +106,12 @@ def _post_cgi(
         url, data=data, headers={"Content-Type": "application/json"}, method="POST"
     )
     # LAN Reolink NVRs use self-signed certificates when HTTPS is enabled.
-    ctx = ssl._create_unverified_context() if url.startswith("https://") else None  # noqa: SLF001
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if url.startswith("https://"):
+        ctx = ssl._create_unverified_context()  # noqa: SLF001
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(req, timeout=timeout) as resp:
         body = json.loads(resp.read().decode("utf-8", errors="replace"))
     if not isinstance(body, list):
         raise OSError("unexpected response from Reolink device")
@@ -146,15 +166,23 @@ def discover_reolink_cameras(
             resp = _post_cgi(
                 candidate, login_payload, cmd="Login", token="null", timeout=timeout
             )
-            entry = resp[0] if resp else {}
+            entry = _as_dict(resp[0] if resp else None)
             if entry.get("code") == 0:
-                tok = entry.get("value", {}).get("Token", {}).get("name")
+                tok = _as_dict(_as_dict(entry.get("value")).get("Token")).get("name")
                 if tok:
                     active_base = candidate
                     token = str(tok)
                     break
-            detail = entry.get("error", {}).get("detail", "login rejected")
-            raise PermissionError(f"Reolink login failed: {detail}")
+            err_obj = _as_dict(entry.get("error"))
+            detail = str(err_obj.get("detail") or "login rejected")
+            rsp_code = err_obj.get("rspCode")
+            is_auth_err = rsp_code == -7 or any(
+                word in detail.lower()
+                for word in ("login", "password", "user", "auth", "credential")
+            )
+            if is_auth_err:
+                raise PermissionError(f"Reolink login failed: {detail}")
+            last_err = OSError(detail)
         except PermissionError:
             raise
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
@@ -180,13 +208,16 @@ def discover_reolink_cameras(
             if isinstance(item, dict) and item.get("code") == 0
         }
 
-        net_port = by_cmd.get("GetNetPort", {}).get("value", {}).get("NetPort", {})
+        net_port = _as_dict(
+            _as_dict(_as_dict(by_cmd.get("GetNetPort")).get("value")).get("NetPort")
+        )
         rtsp_port = int(net_port.get("rtspPort") or 554)
         rtsp_enabled = bool(net_port.get("rtspEnable", 1))
 
-        ch_val = by_cmd.get("GetChannelstatus", {}).get("value", {})
+        ch_val = _as_dict(_as_dict(by_cmd.get("GetChannelstatus")).get("value"))
         # Reolink NVRs return the channel list under "status" (some docs use "channelStatus").
-        raw_channels = ch_val.get("status") or ch_val.get("channelStatus") or []
+        raw_list = ch_val.get("status") or ch_val.get("channelStatus") or []
+        raw_channels = [item for item in raw_list if isinstance(item, dict)]
 
         # Fallback for standalone Reolink cameras or older NVRs without GetChannelstatus.
         if not raw_channels:
@@ -204,7 +235,9 @@ def discover_reolink_cameras(
                 for item in fallback
                 if isinstance(item, dict) and item.get("code") == 0
             }
-            dev_info = fb_cmd.get("GetDevInfo", {}).get("value", {}).get("DevInfo", {})
+            dev_info = _as_dict(
+                _as_dict(_as_dict(fb_cmd.get("GetDevInfo")).get("value")).get("DevInfo")
+            )
             ch_num = max(1, int(dev_info.get("channelNum") or 1))
             if ch_num > 1:
                 raw_channels = [
@@ -212,9 +245,11 @@ def discover_reolink_cameras(
                     for i in range(ch_num)
                 ]
             else:
-                osd = fb_cmd.get("GetOsd", {}).get("value", {}).get("Osd", {})
+                osd = _as_dict(
+                    _as_dict(_as_dict(fb_cmd.get("GetOsd")).get("value")).get("Osd")
+                )
                 cam_name = (
-                    osd.get("osdChannel", {}).get("name")
+                    _as_dict(osd.get("osdChannel")).get("name")
                     or dev_info.get("name")
                     or "Camera 1"
                 )
@@ -250,17 +285,33 @@ def discover_reolink_cameras(
                     batch_resp = _post_cgi(
                         active_base, batch, token=token, timeout=timeout
                     )
-                    for item in batch_resp:
+                    for req_item, item in zip(batch, batch_resp, strict=False):
                         if not isinstance(item, dict) or item.get("code") != 0:
                             continue
-                        val = item.get("value", {})
-                        if item.get("cmd") == "GetEnc" and "Enc" in val:
+                        val = _as_dict(item.get("value"))
+                        fallback_ch = int(req_item["param"]["channel"])
+                        if item.get("cmd") == "GetEnc" and isinstance(
+                            val.get("Enc"), dict
+                        ):
                             enc = val["Enc"]
-                            enc_by_ch[int(enc.get("channel", 0))] = enc
-                        elif item.get("cmd") == "GetOsd" and "Osd" in val:
+                            ch_i = int(
+                                enc["channel"]
+                                if enc.get("channel") is not None
+                                else fallback_ch
+                            )
+                            enc_by_ch[ch_i] = enc
+                        elif item.get("cmd") == "GetOsd" and isinstance(
+                            val.get("Osd"), dict
+                        ):
                             osd = val["Osd"]
-                            ch_i = int(osd.get("channel", 0))
-                            nm = str(osd.get("osdChannel", {}).get("name", "")).strip()
+                            ch_i = int(
+                                osd["channel"]
+                                if osd.get("channel") is not None
+                                else fallback_ch
+                            )
+                            nm = str(
+                                _as_dict(osd.get("osdChannel")).get("name") or ""
+                            ).strip()
                             if nm:
                                 osd_by_ch[ch_i] = nm
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError):
@@ -276,7 +327,7 @@ def discover_reolink_cameras(
             if not online and not model and not raw_name:
                 continue
             name = osd_by_ch.get(ch_id) or raw_name or f"Channel {ch_id + 1}"
-            main_stream = enc_by_ch.get(ch_id, {}).get("mainStream", {})
+            main_stream = _as_dict(_as_dict(enc_by_ch.get(ch_id)).get("mainStream"))
             codec = str(main_stream.get("vType") or "h264").lower()
             size = str(main_stream.get("size") or "").replace("*", "×")
             if not size and main_stream.get("width") and main_stream.get("height"):

@@ -133,3 +133,76 @@ def test_discover_reolink_handles_bad_login_and_standalone_camera(monkeypatch):
 
     with pytest.raises(ValueError, match="host or IP is required"):
         discover_reolink_cameras("   ")
+
+
+def test_reolink_custom_port_https_fallback_null_fields_and_missing_enc_channel(
+    monkeypatch,
+):
+    from eulerian_magnification.reolink import _normalize_host
+
+    urls, rtsp_host = _normalize_host("192.168.1.23:8443")
+    assert rtsp_host == "192.168.1.23"
+    assert urls == ["http://192.168.1.23:8443", "https://192.168.1.23:8443"]
+
+    def fake_post(base_url, payload, *, cmd=None, token=None, timeout=5.0):
+        cmds = [p["cmd"] for p in payload]
+        if cmds == ["Login"]:
+            # Simulate HTTP failing with a non-auth protocol error, then HTTPS succeeding.
+            if base_url.startswith("http://"):
+                return [
+                    {
+                        "cmd": "Login",
+                        "code": 1,
+                        "error": {"detail": "param error", "rspCode": -4},
+                    }
+                ]
+            return [{"cmd": "Login", "code": 0, "value": {"Token": {"name": "t"}}}]
+        if cmds == ["GetChannelstatus", "GetNetPort"]:
+            return [
+                {
+                    "cmd": "GetChannelstatus",
+                    "code": 0,
+                    "value": {
+                        "status": [
+                            {"channel": 0, "online": 1, "name": "Cam A"},
+                            {"channel": 1, "online": 1, "name": "Cam B"},
+                        ]
+                    },
+                },
+                {"cmd": "GetNetPort", "code": 0, "value": None},  # null value!
+            ]
+        if "GetEnc" in cmds:
+            # Omit inner "channel" keys & include null osdChannel to test fallback pairing.
+            return [
+                {
+                    "cmd": "GetEnc",
+                    "code": 0,
+                    "value": {
+                        "Enc": {"mainStream": {"vType": "h264", "frameRate": 20}}
+                    },
+                },
+                {"cmd": "GetOsd", "code": 0, "value": {"Osd": {"osdChannel": None}}},
+                {
+                    "cmd": "GetEnc",
+                    "code": 0,
+                    "value": {
+                        "Enc": {"mainStream": {"vType": "h265", "frameRate": 15}}
+                    },
+                },
+                {
+                    "cmd": "GetOsd",
+                    "code": 0,
+                    "value": {"Osd": {"osdChannel": {"name": "Nursery"}}},
+                },
+            ]
+        return [{"cmd": "Logout", "code": 0}]
+
+    monkeypatch.setattr("eulerian_magnification.reolink._post_cgi", fake_post)
+    channels, rtsp_enabled = discover_reolink_cameras(
+        "192.168.1.23:8443", "admin", "pw"
+    )
+    assert rtsp_enabled is True
+    assert [(c.channel, c.name, c.codec, c.fps) for c in channels] == [
+        (0, "Cam A", "h264", 20),
+        (1, "Nursery", "h265", 15),
+    ]

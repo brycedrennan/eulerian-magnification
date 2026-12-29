@@ -353,6 +353,7 @@ class FaceTracker:
         self._prev_mask: np.ndarray | None = None
         self._prev_center: tuple[float, float] | None = None
         self._last_skin: bool | None = None
+        self._frame_shape: tuple[int, int] | None = None
         self._motion_frac: float = 0.0
         self._missed = 0
         self._frame_count = 0
@@ -415,6 +416,10 @@ class FaceTracker:
         self, frame: np.ndarray, *, skin: bool = True
     ) -> tuple[np.ndarray, list[Face]]:
         """Update tracked faces for `frame` and return `(mask, faces)`."""
+        shape = (frame.shape[0], frame.shape[1])
+        if self._frame_shape is not None and self._frame_shape != shape:
+            self.reset()
+        self._frame_shape = shape
         prev_faces = self._faces
         disp_frac = 0.0
         if self._frame_count % self._detect_every == 0 or not self._faces:
@@ -465,7 +470,8 @@ class FaceTracker:
                     self._skin_models = [None] * len(detected)
             else:
                 self._missed += 1
-                if self._missed > self._hold_frames:
+                max_missed = max(1, self._hold_frames // self._detect_every)
+                if self._missed > max_missed:
                     self._faces = []
                     self._skin_models = []
                     self._prev_mask = None
@@ -530,6 +536,7 @@ class FaceTracker:
         self._prev_mask = None
         self._prev_center = None
         self._last_skin = None
+        self._frame_shape = None
         self._motion_frac = 0.0
         self._missed = 0
         self._frame_count = 0

@@ -178,6 +178,36 @@ def test_face_tracker_stabilizes_noisy_skin_mask_and_tracks_motion(monkeypatch):
     assert moved_mask[128, 76] < 0.15
 
 
+def test_face_tracker_resets_on_frame_size_change_and_honors_hold_frames(monkeypatch):
+    frame, f0 = _synthetic_face_frame()
+    calls = 0
+
+    def fake_detect(_fr):
+        nonlocal calls
+        calls += 1
+        return [f0] if calls == 1 else []
+
+    tracker = FaceTracker(detect_every=3, smooth=0.4, hold_frames=6)
+    monkeypatch.setattr(tracker, "detect", fake_detect)
+
+    _, faces = tracker.update(frame, skin=True)
+    assert len(faces) == 1
+    # hold_frames=6 with detect_every=3 -> clears after max(1, 6//3)=2 missed detections (~9 frames, not 21).
+    for _ in range(9):
+        _, faces = tracker.update(frame, skin=True)
+    assert faces == []
+
+    # Changing frame dimensions forces an immediate reset and re-detection.
+    calls = 0
+    _, faces = tracker.update(frame, skin=True)
+    assert len(faces) == 1
+    small = frame[::2, ::2]
+    _, faces_resized = tracker.update(small, skin=True)
+    assert (
+        faces_resized == []
+    )  # stale full-res face cleared instead of projected onto half-res
+
+
 def test_face_tracker_validates_arguments():
     with pytest.raises(ValueError, match="score_threshold"):
         FaceTracker(score_threshold=1.5)

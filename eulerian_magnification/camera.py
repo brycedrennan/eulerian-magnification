@@ -16,7 +16,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -92,18 +92,42 @@ def _parse_camera_source(raw: int | str) -> CameraSource:
     return text
 
 
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {"password", "pass", "pwd", "token", "user", "username", "auth"}
+)
+
+
 def _redact_source(source: CameraSource) -> str:
-    """Hide any username/password embedded in an RTSP/HTTP camera URL."""
+    """Hide any username/password/token embedded in an RTSP/HTTP camera URL without raising."""
     if isinstance(source, int):
         return str(source)
-    parts = urlsplit(source)
-    if parts.username is None and parts.password is None:
-        return source
-    host = parts.hostname or ""
-    if ":" in host:
-        host = f"[{host}]"
-    netloc = f"***@{host}:{parts.port}" if parts.port else f"***@{host}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    text = str(source)
+    if "://" not in text:
+        return text
+    scheme, rest = text.split("://", 1)
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    tail = "" if slash_idx == -1 else rest[slash_idx:]
+    if "@" in authority:
+        _, host_part = authority.rsplit("@", 1)
+        authority = f"***@{host_part}"
+    if "?" in tail:
+        path_part, q_and_frag = tail.split("?", 1)
+        if "#" in q_and_frag:
+            q_part, frag = q_and_frag.split("#", 1)
+            frag_part = f"#{frag}"
+        else:
+            q_part, frag_part = q_and_frag, ""
+        scrubbed = []
+        for piece in q_part.split("&"):
+            if "=" in piece:
+                k, _ = piece.split("=", 1)
+                if k.lower() in _SENSITIVE_QUERY_KEYS:
+                    scrubbed.append(f"{k}=***")
+                    continue
+            scrubbed.append(piece)
+        tail = f"{path_part}?{'&'.join(scrubbed)}{frag_part}"
+    return f"{scheme}://{authority}{tail}"
 
 
 def _is_network_stream(source: CameraSource | None) -> bool:
@@ -313,6 +337,8 @@ class _CameraSession:
         self._default_output = output
         self._cameras = _list_cameras()
         self._camera_label: str | None = None
+        self._camera_id: str | None = None
+        self._nominal_fps: float | None = None
         self._reolink_channels: list[dict[str, Any]] = []
         self._reolink_urls: dict[str, tuple[str, str]] = {}
         self._reolink_rtsp_enabled = True
@@ -397,6 +423,7 @@ class _CameraSession:
                     c.camera if isinstance(c.camera, int) else _redact_source(c.camera)
                 ),
                 "camera_active": c.camera is not None,
+                "camera_id": self._camera_id,
                 "camera_label": self._camera_label,
                 "cameras": self._cameras,
                 "reolink_channels": list(self._reolink_channels),
@@ -540,16 +567,21 @@ class _CameraSession:
 
             new_camera = c.camera
             new_camera_label = self._camera_label
+            new_camera_id = self._camera_id
             if "camera" in patch:
                 raw_cam = patch["camera"]
                 if raw_cam is None:
                     new_camera = None
                     new_camera_label = None
+                    new_camera_id = None
                 elif isinstance(raw_cam, str) and raw_cam in self._reolink_urls:
                     new_camera, new_camera_label = self._reolink_urls[raw_cam]
+                    new_camera_id = raw_cam
                 else:
                     new_camera = _parse_camera_source(raw_cam)
                     new_camera_label = None
+                    new_camera_id = None
+            camera_changed = new_camera != c.camera
 
             new_auto = (
                 bool(patch["auto_tune"])
@@ -558,25 +590,47 @@ class _CameraSession:
             )
             new_denoise = bool(patch.get("denoise", c.denoise))
 
+            new_auto_range = c.auto_range
             if "auto_range" in patch:
                 ar = patch["auto_range"]
-                c.auto_range = (float(ar[0]), float(ar[1]))
+                if not isinstance(ar, list) or len(ar) != 2:
+                    raise ValueError("auto_range must be [low, high]")
+                ar_lo, ar_hi = float(ar[0]), float(ar[1])
+                if not (0 < ar_lo < ar_hi < math.inf):
+                    raise ValueError(
+                        f"auto_range needs 0 < low < high, got {ar_lo:g}-{ar_hi:g} Hz"
+                    )
+                new_auto_range = (ar_lo, ar_hi)
 
             new_face_mask = bool(patch.get("face_mask", c.face_mask))
             new_skin_only = bool(patch.get("skin_only", c.skin_only))
             new_face_overlay = bool(patch.get("face_overlay", c.face_overlay))
             new_track_motion = bool(patch.get("track_motion", c.track_motion))
-            new_vitals = bool(patch.get("vitals", c.vitals))
-            if "mode" in patch and patch["mode"] != "color" and "vitals" not in patch:
-                new_vitals = False
             new_baby_track = bool(patch.get("baby_track", c.baby_track))
+            if (
+                "region" in patch
+                and new_region is not None
+                and "baby_track" not in patch
+            ):
+                new_baby_track = False
             if new_face_mask and "baby_track" not in patch:
                 new_baby_track = False
             if new_baby_track and "face_mask" not in patch:
                 new_face_mask = False
+            new_vitals = bool(patch.get("vitals", c.vitals))
+            if "mode" in patch and patch["mode"] != "color" and "vitals" not in patch:
+                new_vitals = False
+            if not new_face_mask or new_baby_track:
+                new_vitals = False
             new_zoom_roi = bool(patch.get("zoom_roi", c.zoom_roi))
             new_zoom_box = c.zoom_box
-            if "region" in patch and new_region is None:
+            if camera_changed:
+                new_region = None
+                new_zoom_box = None
+                region_changed = True
+            elif new_baby_track and not c.baby_track:
+                new_zoom_box = None
+            elif "region" in patch and new_region is None:
                 new_zoom_box = None
             elif not new_zoom_roi:
                 new_zoom_box = None
@@ -614,6 +668,7 @@ class _CameraSession:
             elif new_side:
                 new_split = None
 
+            width_changed = new_max_width != c.max_width
             face_changed = (
                 new_face_mask != c.face_mask
                 or new_skin_only != c.skin_only
@@ -641,6 +696,7 @@ class _CameraSession:
             c.baby_track = new_baby_track
             c.zoom_roi = new_zoom_roi
             c.zoom_box = new_zoom_box
+            c.auto_range = new_auto_range
             if "active_preset" in patch:
                 c.active_preset = patch["active_preset"]
             elif manual_freq or "mode" in patch:
@@ -650,11 +706,12 @@ class _CameraSession:
             c.skin_only = new_skin_only
             c.face_overlay = new_face_overlay
             c.track_motion = new_track_motion
-            c.paused = bool(patch.get("paused", c.paused))
+            c.paused = False if camera_changed else bool(patch.get("paused", c.paused))
             c.auto_tune = new_auto
             c.denoise = new_denoise
             c.camera = new_camera
             self._camera_label = new_camera_label
+            self._camera_id = new_camera_id
             if not new_face_mask:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
@@ -666,16 +723,20 @@ class _CameraSession:
             if not new_vitals:
                 self._breath_hz = None
                 self._breath_snr = 0.0
-            if not new_auto or region_changed or face_changed:
+            if not new_auto or region_changed or face_changed or width_changed:
                 self._locked_hz = None
                 self._locked_peaks = []
                 self._candidate_peaks = []
                 self._candidate_hits = 0
-            if region_changed or face_changed:
+            if region_changed or face_changed or width_changed or camera_changed:
                 self._spec_columns.clear()
                 self._wave_samples.clear()
                 self._skin_rgb_series.clear()
                 self._hotspot_map = None
+            if width_changed or camera_changed:
+                self._history.clear()
+                self._history_times.clear()
+                self._baby_history.clear()
             self._error = None
             self._config_version += 1
         return self.state()
@@ -789,14 +850,25 @@ class _CameraSession:
             region = self._config.region
             frame_size = self._frame_size
             face_on = self._config.face_mask
+            faces_detected = self._faces_detected
             mode = self._config.mode
             face_mask_small = self._latest_face_mask_small
             skin_series = list(self._skin_rgb_series)
+            nominal_fps = self._nominal_fps
         # In face+color mode, cancel background exposure drift and extract a specular-invariant POS pulse trace.
-        if face_on and mode == "color" and len(skin_series) >= 15:
+        if (
+            face_on
+            and mode == "color"
+            and faces_detected > 0
+            and len(skin_series) >= 15
+        ):
             elapsed_s = skin_series[-1][0] - skin_series[0][0]
-            if elapsed_s > 0:
-                fps_s = (len(skin_series) - 1) / elapsed_s
+            fps_s = (
+                nominal_fps
+                if nominal_fps is not None
+                else ((len(skin_series) - 1) / elapsed_s if elapsed_s > 0 else 0.0)
+            )
+            if fps_s > 0:
                 arr = np.asarray(skin_series, dtype=np.float32)
                 rgb = arr[:, 1:4]
                 bg = arr[:, 4]
@@ -809,9 +881,13 @@ class _CameraSession:
         if len(frames) < 10 or len(times) < 2:
             return None
         elapsed = times[-1] - times[0]
-        if elapsed <= 0:
+        fps = (
+            nominal_fps
+            if nominal_fps is not None
+            else ((len(times) - 1) / elapsed if elapsed > 0 else 0.0)
+        )
+        if fps <= 0:
             return None
-        fps = (len(times) - 1) / elapsed
         # If face masking is active and a face is tracked, isolate pixels inside the face mask.
         face_crop = None
         if face_on and face_mask_small is not None:
@@ -866,6 +942,7 @@ class _CameraSession:
         small, fps = data
         nyquist = fps / 2
         with self._lock:
+            start_version = self._config_version
             active_max = max(hi for _, hi in self._config.active_bands())
             auto_tune = self._config.auto_tune
             auto_lo, auto_hi = self._config.auto_range
@@ -964,6 +1041,8 @@ class _CameraSession:
         strong_peaks.sort()
 
         with self._lock:
+            if self._config_version != start_version:
+                return
             self._spec_range = (f_lo, round(f_hi, 2))
             self._spec_seq += 1
             self._spec_columns.append((self._spec_seq, column))
@@ -976,8 +1055,14 @@ class _CameraSession:
             self._update_breath_spectrum()
 
         with self._lock:
-            # Freeze frequency re-locking during large scene/head motion spikes.
-            if not auto_tune or not in_range or motion_artifact:
+            # Discard stale auto-tune output if user changed config concurrently.
+            if (
+                self._config_version != start_version
+                or not self._config.auto_tune
+                or not auto_tune
+                or not in_range
+                or motion_artifact
+            ):
                 return
             if strong_peaks:
                 self._weak_ticks = 0
@@ -1046,12 +1131,17 @@ class _CameraSession:
             frames = list(self._history)
             times = list(self._history_times)
             fmask_small = self._latest_face_mask_small
+            nominal_fps = self._nominal_fps
         if len(frames) < 25 or len(times) < 2:
             return
         elapsed = times[-1] - times[0]
-        if elapsed <= 0:
+        fps = (
+            nominal_fps
+            if nominal_fps is not None
+            else ((len(times) - 1) / elapsed if elapsed > 0 else 0.0)
+        )
+        if fps <= 0:
             return
-        fps = (len(times) - 1) / elapsed
         body_weight: np.ndarray | None = None
         if fmask_small is not None and fmask_small.shape == frames[-1].shape:
             body = 1.0 - fmask_small
@@ -1175,20 +1265,29 @@ class _CameraSession:
             return None, str(error)
         return mag, None
 
+    def _close_recorder(self, *, record_error: bool = True) -> None:
+        if self._recorder is None:
+            return
+        rec, self._recorder = self._recorder, None
+        try:
+            rec.close()
+        except OSError as error:
+            if record_error:
+                with self._lock:
+                    self._want_recording = False
+                    self._error = str(error)
+
     def _record_frame(self, frame: np.ndarray, fps: float) -> None:
         with self._lock:
             want = self._want_recording
             target = self._recording_path
         if not want:
-            if self._recorder is not None:
-                self._recorder.close()
-                self._recorder = None
+            self._close_recorder()
             return
         if target is None or fps <= 0:
             return
         if self._recorder is not None and self._recorder.shape != frame.shape:
-            self._recorder.close()
-            self._recorder = None
+            self._close_recorder()
             with self._lock:
                 self._want_recording = False
                 self._warning = "Recording stopped because frame size changed"
@@ -1204,8 +1303,7 @@ class _CameraSession:
         try:
             self._recorder.write(frame)
         except OSError as error:
-            self._recorder.close()
-            self._recorder = None
+            self._close_recorder(record_error=False)
             with self._lock:
                 self._want_recording = False
                 self._error = str(error)
@@ -1294,7 +1392,12 @@ class _CameraSession:
             gy2 = max(gy1 + 1, min(gh, round((y + h) * gh / fh)))
             patch_gray = gray[gy1:gy2, gx1:gx2]
         if cfg.mode == "color":
-            return float(-patch_bgr[..., 1].mean())
+            if patch_bgr.size == 0:
+                return None
+            val = float(-patch_bgr[..., 1].mean())
+            return val if math.isfinite(val) else None
+        if patch_gray.size == 0:
+            return None
         g = patch_gray.astype(np.float32)
         with self._lock:
             hotspot = self._hotspot_map
@@ -1311,6 +1414,8 @@ class _CameraSession:
 
     def _run(self) -> None:
         active_camera = self._config.camera
+        active_camera_label = self._camera_label
+        active_camera_id = self._camera_id
         mag: Magnifier | None = None
         breath_mag: Magnifier | None = None
         breath_wave_filter: Bandpass | None = None
@@ -1318,15 +1423,20 @@ class _CameraSession:
         face_tracker: FaceTracker | None = None
         baby_tracker: BabyTracker | None = None
         locked_baby_zoom: tuple[float, float, float, float] | None = None
+        prev_crop: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        prev_frame_shape: tuple[int, int] | None = None
         built_version = -1
         built_fps = 0.0
         nominal_fps = _stream_nominal_fps(self._capture, active_camera)
+        with self._lock:
+            self._nominal_fps = nominal_fps
         timestamps: deque[float] = deque(
             maxlen=120
             if (active_camera is not None and _is_network_stream(active_camera))
             else 30
         )
         warmup = 0
+        was_paused = False
         prev_gray: np.ndarray | None = None
         prev_face_center: tuple[float, float] | None = None
         start_time = time.perf_counter()
@@ -1335,8 +1445,11 @@ class _CameraSession:
                 with self._lock:
                     paused = self._config.paused
                     target_cam = self._config.camera
+                    target_label = self._camera_label
+                    target_id = self._camera_id
                     max_width = self._config.max_width
                     version = self._config_version
+                    want_rec = self._want_recording
                     cfg = _LiveConfig(**self._config.__dict__)
 
                 if target_cam is None:
@@ -1345,8 +1458,14 @@ class _CameraSession:
                         self._capture = None
                     if active_camera is not None:
                         active_camera = None
+                        active_camera_label = None
+                        active_camera_id = None
                         nominal_fps = None
                         warmup = 0
+                        was_paused = False
+                        built_version = -1
+                        prev_crop = (0.0, 0.0, 1.0, 1.0)
+                        prev_frame_shape = None
                         timestamps.clear()
                         mag = None
                         breath_mag = None
@@ -1357,12 +1476,11 @@ class _CameraSession:
                             face_tracker.reset()
                         if baby_tracker is not None:
                             baby_tracker.reset()
-                        if self._recorder is not None:
-                            with suppress(OSError):
-                                self._recorder.close()
-                            self._recorder = None
+                        self._close_recorder(record_error=False)
                         with self._lock:
                             self._want_recording = False
+                            self._config.paused = False
+                            self._nominal_fps = None
                             self._fps = 0.0
                             self._frame_size = None
                             self._history.clear()
@@ -1389,14 +1507,41 @@ class _CameraSession:
                     continue
 
                 if paused:
+                    was_paused = True
+                    if not want_rec:
+                        self._close_recorder()
                     time.sleep(0.03)
                     continue
 
+                if was_paused:
+                    was_paused = False
+                    timestamps.clear()
+                    built_version = -1
+                    mag = None
+                    breath_mag = None
+                    prev_gray = None
+                    prev_face_center = None
+                    with self._lock:
+                        self._history.clear()
+                        self._history_times.clear()
+                        self._baby_history.clear()
+                        self._skin_rgb_series.clear()
+                        self._hotspot_map = None
+
                 if target_cam != active_camera or self._capture is None:
+                    self._close_recorder()
+                    with self._lock:
+                        if self._want_recording and target_cam != active_camera:
+                            self._want_recording = False
                     if self._switch_camera(target_cam):
                         active_camera = target_cam
+                        active_camera_label = target_label
+                        active_camera_id = target_id
                         nominal_fps = _stream_nominal_fps(self._capture, active_camera)
                         warmup = 0
+                        built_version = -1
+                        prev_crop = (0.0, 0.0, 1.0, 1.0)
+                        prev_frame_shape = None
                         timestamps = deque(
                             maxlen=120 if _is_network_stream(active_camera) else 30
                         )
@@ -1410,6 +1555,7 @@ class _CameraSession:
                         if baby_tracker is not None:
                             baby_tracker.reset()
                         with self._lock:
+                            self._nominal_fps = nominal_fps
                             self._history.clear()
                             self._history_times.clear()
                             self._baby_history.clear()
@@ -1422,7 +1568,11 @@ class _CameraSession:
                             self._dark_hint = None
                     else:
                         with self._lock:
-                            self._config.camera = active_camera
+                            # Only revert if user has not already picked a different source.
+                            if self._config.camera == target_cam:
+                                self._config.camera = active_camera
+                                self._camera_label = active_camera_label
+                                self._camera_id = active_camera_id
                         if self._capture is None:
                             time.sleep(0.05)
                             continue
@@ -1439,10 +1589,18 @@ class _CameraSession:
                                 self._capture, active_camera
                             )
                             timestamps.clear()
+                            built_version = -1
                             mag = None
                             breath_mag = None
                             prev_gray = None
                             prev_face_center = None
+                            with self._lock:
+                                self._nominal_fps = nominal_fps
+                                self._history.clear()
+                                self._history_times.clear()
+                                self._baby_history.clear()
+                                self._skin_rgb_series.clear()
+                                self._hotspot_map = None
                         elif self._stop_event.is_set():
                             break
                         else:
@@ -1473,6 +1631,11 @@ class _CameraSession:
                     while max(b_gray.shape) > 64:
                         b_gray = cv2.pyrDown(b_gray)
                     with self._lock:
+                        if (
+                            self._baby_history
+                            and self._baby_history[-1].shape != b_gray.shape
+                        ):
+                            self._baby_history.clear()
                         self._baby_history.append(b_gray)
                         self._baby_detected = baby_person is not None
                         self._breathing_spot_locked = baby_spot is not None
@@ -1516,6 +1679,26 @@ class _CameraSession:
                     frame = _downscale(raw_frame, max_width)
 
                 h, w = frame.shape[:2]
+
+                # Reset temporal state whenever the zoom crop or frame geometry changes
+                # (prevents mixed-shape crashes and cross-cut filter ghosts).
+                if active_crop != prev_crop or (
+                    prev_frame_shape is not None and prev_frame_shape != (h, w)
+                ):
+                    built_version = -1
+                    mag = None
+                    breath_mag = None
+                    prev_gray = None
+                    prev_face_center = None
+                    if face_tracker is not None:
+                        face_tracker.reset()
+                    with self._lock:
+                        self._history.clear()
+                        self._history_times.clear()
+                        self._skin_rgb_series.clear()
+                        self._hotspot_map = None
+                prev_crop = active_crop
+                prev_frame_shape = (h, w)
 
                 # Project baby boxes into the active (possibly zoomed) viewport.
                 view_person: PersonBox | None = None
@@ -1633,6 +1816,8 @@ class _CameraSession:
                         self._latest_face_mask_small = small_fmask
                         if skin_sample is not None:
                             self._skin_rgb_series.append(skin_sample)
+                        elif not detected_faces:
+                            self._skin_rgb_series.clear()
                 elif face_tracker is not None:
                     face_tracker.reset()
                     prev_face_center = None
@@ -1651,6 +1836,9 @@ class _CameraSession:
                     self._frame_size = (w, h)
                     self._active_crop = active_crop
                     self._zoom_factor = zoom_factor
+                    if self._history and self._history[-1].shape != gray.shape:
+                        self._history.clear()
+                        self._history_times.clear()
                     self._history.append(gray)
                     self._history_times.append(now)
                     self._motion_artifact = motion_artifact
@@ -1672,7 +1860,7 @@ class _CameraSession:
                         and built_fps > 0
                         and abs(effective_fps - built_fps) / built_fps > drift_tol
                     )
-                    if version != built_version or mag is None or fps_drifted:
+                    if version != built_version or fps_drifted:
                         mag, warning = self._build_magnifier(cfg, effective_fps)
                         wave_filters = self._build_wave_filters(cfg, effective_fps)
                         if cfg.vitals and _BREATH_BAND[1] < effective_fps / 2:
@@ -1731,7 +1919,7 @@ class _CameraSession:
                         elif raw_sig is not None:
                             sample = np.array([raw_sig], dtype=np.float32)
                             vals = [round(float(f(sample)[0]), 4) for f in wave_filters]
-                        if vals is not None:
+                        if vals is not None and all(math.isfinite(v) for v in vals):
                             with self._lock:
                                 self._wave_seq += 1
                                 self._wave_samples.append(
@@ -1806,11 +1994,29 @@ class _CameraSession:
                 self._frame_cond.notify_all()
 
 
-def _is_local_origin(origin: str | None) -> bool:
+_MAX_JSON_BODY = 65_536
+
+
+def _is_valid_host(host: str | None, port: int) -> bool:
+    """Reject DNS-rebinding requests whose Host header isn't this local server."""
+    if not host:
+        return True
+    low = host.strip().lower()
+    allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    if port == 80:
+        allowed |= {"127.0.0.1", "localhost", "[::1]"}
+    return low in allowed
+
+
+def _is_local_origin(origin: str | None, port: int) -> bool:
     if not origin:
         return True
     parsed = urlparse(origin)
-    return parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+    return (
+        parsed.scheme == "http"
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+        and parsed.port == port
+    )
 
 
 def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
@@ -1820,10 +2026,30 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
+        def _server_port(self) -> int:
+            return int(getattr(self.server, "server_port", 0))
+
+        def _check_request_origin(self, *, require_origin: bool = False) -> bool:
+            port = self._server_port()
+            if not _is_valid_host(self.headers.get("Host"), port):
+                self._send_json({"error": "forbidden host"}, HTTPStatus.FORBIDDEN)
+                return False
+            if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                self._send_json(
+                    {"error": "forbidden cross-site request"}, HTTPStatus.FORBIDDEN
+                )
+                return False
+            if require_origin and not _is_local_origin(
+                self.headers.get("Origin"), port
+            ):
+                self._send_json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
         def _send_json(
             self, payload: dict[str, Any], status: int = HTTPStatus.OK
         ) -> None:
-            body = json.dumps(payload).encode("utf-8")
+            body = json.dumps(payload, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1833,6 +2059,8 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > _MAX_JSON_BODY:
+                raise ValueError(f"request body too large (max {_MAX_JSON_BODY} bytes)")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -1840,6 +2068,8 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
             return data
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_request_origin():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             if path == "/":
@@ -1852,8 +2082,15 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                 self._send_json(session.state())
             elif path == "/api/spectrum":
                 qs = parse_qs(parsed.query)
-                since = int(qs.get("since", ["0"])[0])
-                wave_since = int(qs.get("wave_since", ["0"])[0])
+                try:
+                    since = int(qs.get("since", ["0"])[0])
+                    wave_since = int(qs.get("wave_since", ["0"])[0])
+                except ValueError:
+                    self._send_json(
+                        {"error": "since and wave_since must be integers"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
                 self._send_json(session.spectrum(since=since, wave_since=wave_since))
             elif path == "/stream":
                 self.send_response(HTTPStatus.OK)
@@ -1881,8 +2118,7 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                 self.send_error(HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
-            if not _is_local_origin(self.headers.get("Origin")):
-                self._send_json({"error": "forbidden origin"}, HTTPStatus.FORBIDDEN)
+            if not self._check_request_origin(require_origin=True):
                 return
             path = urlparse(self.path).path
             try:
@@ -1894,11 +2130,14 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/detect":
                     self._send_json({"peaks": session.detect_frequencies()})
                 elif path == "/api/reolink/discover":
+                    raw_host = body.get("host")
+                    raw_user = body.get("username")
+                    raw_pass = body.get("password")
                     self._send_json(
                         session.discover_reolink(
-                            str(body.get("host", "")),
-                            str(body.get("username", "admin")),
-                            str(body.get("password", "")),
+                            raw_host if isinstance(raw_host, str) else "",
+                            raw_user if isinstance(raw_user, str) else "admin",
+                            raw_pass if isinstance(raw_pass, str) else "",
                         )
                     )
                 elif path == "/api/record":

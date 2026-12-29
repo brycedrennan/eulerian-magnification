@@ -62,10 +62,21 @@ def pos_pulse_signal(rgb: np.ndarray, fps: float) -> np.ndarray:
     if n < 4:
         return np.zeros(n, dtype=np.float32)
 
-    win = max(8, min(n, round(1.6 * fps)))
+    is_monochrome = bool(
+        np.allclose(arr[:, 0], arr[:, 1], rtol=1e-4, atol=1e-4)
+        and np.allclose(arr[:, 1], arr[:, 2], rtol=1e-4, atol=1e-4)
+    )
+    if is_monochrome:
+        # Monochrome fallback (e.g. grayscale IR camera or synthetic test footage).
+        g = arr[:, 1]
+        g_mean = float(g.mean())
+        if g_mean <= 1e-6:
+            return np.zeros(n, dtype=np.float32)
+        return (-detrend(g / g_mean - 1.0, type="linear")).astype(np.float32)
+
+    win = min(n, max(8, round(1.6 * fps)))
     out = np.zeros(n, dtype=np.float64)
     counts = np.zeros(n, dtype=np.float64)
-    chroma_energy = 0.0
 
     for start in range(n - win + 1):
         seg = arr[start : start + win]
@@ -77,7 +88,6 @@ def pos_pulse_signal(rgb: np.ndarray, fps: float) -> np.ndarray:
         s2 = cn[:, 1] + cn[:, 2] - 2.0 * cn[:, 0]
         std1 = float(s1.std())
         std2 = float(s2.std())
-        chroma_energy += std1 + std2
         if std2 > 1e-7:
             h = -(s1 + (std1 / std2) * s2)
         else:
@@ -85,14 +95,6 @@ def pos_pulse_signal(rgb: np.ndarray, fps: float) -> np.ndarray:
         h = h - h.mean()
         out[start : start + win] += h
         counts[start : start + win] += 1.0
-
-    if chroma_energy <= 1e-6:
-        # Monochrome fallback (e.g. grayscale camera or synthetic test footage).
-        g = arr[:, 1]
-        g_mean = float(g.mean())
-        if g_mean <= 1e-6:
-            return np.zeros(n, dtype=np.float32)
-        return (-detrend(g / g_mean - 1.0, type="linear")).astype(np.float32)
 
     valid = counts > 0
     out[valid] /= counts[valid]

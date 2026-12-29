@@ -41,6 +41,16 @@ def test_pos_cancels_specular_glare_and_keeps_pulse():
     mono = np.column_stack([120 + 10 * pulse] * 3)
     assert _dominant_hz(pos_pulse_signal(mono, fps), fps) == pytest.approx(1.2, abs=0.1)
 
+    # Pure uniform illumination flicker on colored skin cancels to ~0 (must NOT fall back to green).
+    pure_flicker = np.column_stack([180.0 * glare, 130.0 * glare, 100.0 * glare])
+    assert float(np.max(np.abs(pos_pulse_signal(pure_flicker, fps)))) < 1e-5
+
+    # Short 4..7 sample RGB traces still run POS cleanly without skipping the window loop.
+    short_rgb = rgb[:6]
+    short_out = pos_pulse_signal(short_rgb, fps)
+    assert short_out.shape == (6,)
+    assert float(np.max(np.abs(short_out))) > 1e-4
+
 
 def test_cancel_background_exposure_removes_room_flicker():
     fps = 30.0

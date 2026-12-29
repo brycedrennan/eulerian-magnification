@@ -292,9 +292,9 @@ def _ffmpeg_writer(
         source = str(Path(audio_from).resolve())
         offset = _video_delay(source) + audio_start
         command += ["-itsoffset", str(-offset), "-i", source]
-        # aresample trims or pads the start so the audio begins exactly with the first frame.
+        # aresample trims/pads the start, and apad ensures -shortest stops at video EOF even if audio is shorter.
         command += ["-map", "0:v", "-map", "1:a:0?", "-shortest"]
-        command += ["-af", "aresample=async=1:first_pts=0"]
+        command += ["-af", "aresample=async=1:first_pts=0,apad"]
         if suffix in {".avi", ".mkv"}:
             command += ["-c:a", "pcm_s16le"]
         elif suffix == ".webm":

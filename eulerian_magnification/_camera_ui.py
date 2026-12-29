@@ -971,7 +971,15 @@ function renderPicker(s) {
       const card = document.createElement("button");
       card.type = "button";
       card.className = "cam-card clickable";
-      card.innerHTML = `<div class="cam-card-head"><span>${c.name}</span><span class="cam-meta">#${c.index}</span></div>`;
+      const head = document.createElement("div");
+      head.className = "cam-card-head";
+      const title = document.createElement("span");
+      title.textContent = String(c.name);
+      const idx = document.createElement("span");
+      idx.className = "cam-meta";
+      idx.textContent = `#${c.index}`;
+      head.append(title, idx);
+      card.appendChild(head);
       card.addEventListener("click", () => connectCameraSource(c.index));
       localBox.appendChild(card);
     }
@@ -1148,7 +1156,7 @@ function render(s) {
     const sel = $("cam-select");
     const key = (s.cameras || []).map((c) => `${c.index}:${c.name}`).join("|")
       + "|r:" + rOnline.map((c) => `${c.main_id}:${c.name}`).join("|")
-      + (isStream ? `|stream:${s.camera}:${s.camera_label || ""}` : "")
+      + (isStream ? `|stream:${s.camera}:${s.camera_id || ""}:${s.camera_label || ""}` : "")
       + (s.camera === null ? "|none" : "");
     if (sel.dataset.key !== key) {
       sel.innerHTML = "";
@@ -1165,10 +1173,10 @@ function render(s) {
       for (const ch of rOnline) {
         const opt = document.createElement("option");
         opt.value = ch.main_id;
-        opt.textContent = `Reolink · ${ch.name}`;
+        opt.textContent = `Reolink Ch ${ch.channel_num} · ${ch.name}`;
         sel.appendChild(opt);
       }
-      if (isStream && !rOnline.some((ch) => s.camera_label === `${ch.name} (Main)`)) {
+      if (isStream && !rOnline.some((ch) => ch.main_id === s.camera_id)) {
         const opt = document.createElement("option");
         opt.value = "__stream__";
         opt.textContent = s.camera_label || (s.camera.length > 36 ? s.camera.slice(0, 35) + "…" : s.camera);
@@ -1180,7 +1188,7 @@ function render(s) {
     if (s.camera === null) {
       sel.value = "__none__";
     } else if (isStream) {
-      const matched = rOnline.find((ch) => s.camera_label === `${ch.name} (Main)`);
+      const matched = rOnline.find((ch) => ch.main_id === s.camera_id);
       sel.value = matched ? matched.main_id : "__stream__";
     } else {
       sel.value = String(s.camera);
@@ -1200,9 +1208,11 @@ function render(s) {
     ? "Drag the center handle left/right to wipe between Raw and Magnified."
     : (s.face_mask
       ? (s.skin_only ? "Face + adaptive skin mask active (excluding eyes, mouth, background)." : "Face boundary mask active.")
-      : (s.region
-        ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
-        : "Drag on video to magnify one region. Double-click or Esc to clear."));
+      : (s.baby_track
+        ? "Baby Monitor tracking active — drag on video to switch to a manual region, or press Esc to unzoom."
+        : (s.region
+          ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
+          : "Drag on video to magnify one region. Double-click or Esc to clear.")));
 
   const locked = s.locked_peaks && s.locked_peaks.length ? s.locked_peaks : (s.locked_hz ? [s.locked_hz] : []);
   $("spec-status").textContent = locked.length
@@ -1552,13 +1562,21 @@ function updateConfig(patch, immediate = false) {
 }
 
 function bindFreq() {
-  const apply = (fromLow, immediate) => {
-    let lo = parseFloat(fromLow ? $("freq-min").value : $("freq-min-num").value);
-    let hi = parseFloat(fromLow ? $("freq-max").value : $("freq-max-num").value);
+  const apply = (fromSlider, changedLow, immediate) => {
+    let lo = parseFloat(fromSlider ? $("freq-min").value : $("freq-min-num").value);
+    let hi = parseFloat(fromSlider ? $("freq-max").value : $("freq-max-num").value);
     if (!Number.isFinite(lo) || !Number.isFinite(hi)) return;
+    const nyq = state && state.fps ? Math.max(0.2, +(state.fps / 2 - 0.1).toFixed(2)) : 14.5;
+    lo = Math.max(0.05, lo);
+    hi = Math.min(nyq, Math.max(0.1, hi));
     if (lo >= hi) {
-      if (fromLow) hi = +(lo + 0.1).toFixed(2);
-      else lo = Math.max(0.05, +(hi - 0.1).toFixed(2));
+      if (changedLow) {
+        hi = Math.min(nyq, +(lo + 0.1).toFixed(2));
+        if (lo >= hi) lo = Math.max(0.05, +(hi - 0.05).toFixed(2));
+      } else {
+        lo = Math.max(0.05, +(hi - 0.1).toFixed(2));
+        if (lo >= hi) hi = Math.min(nyq, +(lo + 0.05).toFixed(2));
+      }
     }
     $("freq-min").value = $("freq-min-num").value = lo;
     $("freq-max").value = $("freq-max-num").value = hi;
@@ -1566,10 +1584,10 @@ function bindFreq() {
     $("high-bpm").textContent = `${Math.round(hi * 60)}/min`;
     updateConfig({ freq: [lo, hi], auto_tune: false }, immediate);
   };
-  $("freq-min").addEventListener("input", () => apply(true, false));
-  $("freq-max").addEventListener("input", () => apply(true, false));
-  $("freq-min-num").addEventListener("change", () => apply(false, true));
-  $("freq-max-num").addEventListener("change", () => apply(false, true));
+  $("freq-min").addEventListener("input", () => apply(true, true, false));
+  $("freq-max").addEventListener("input", () => apply(true, false, false));
+  $("freq-min-num").addEventListener("change", () => apply(false, true, true));
+  $("freq-max-num").addEventListener("change", () => apply(false, false, true));
 }
 
 function bindSplitHandle() {
@@ -1828,6 +1846,7 @@ function bindControls() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT") return;
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
     else if (e.key === "x" || e.key === "X") $("xray-btn").click();
@@ -1923,7 +1942,7 @@ function bindRoiDrag() {
       specSeq = 0;
       waveSamples = [];
       waveSeq = 0;
-      updateConfig({ region: box, face_mask: false }, true);
+      updateConfig({ region: box, face_mask: false, baby_track: false }, true);
     }
   });
   stage.addEventListener("dblclick", () => {
