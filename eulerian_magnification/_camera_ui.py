@@ -90,7 +90,7 @@ HTML = """<!doctype html>
     display: block;
     width: 100%;
     height: auto;
-    max-height: calc(100vh - 340px);
+    max-height: calc(100vh - 430px);
     object-fit: contain;
     pointer-events: none;
   }
@@ -141,10 +141,27 @@ HTML = """<!doctype html>
     letter-spacing: 0.08em;
     color: var(--muted);
   }
+  #wave {
+    display: block;
+    width: 100%;
+    height: 112px;
+    border-radius: 6px;
+    background: #07080d;
+    border: 1px solid var(--border);
+  }
+  .wave-legend {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted);
+  }
+  .wave-key { display: inline-flex; align-items: center; gap: 5px; }
+  .wave-swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
   #spec {
     display: block;
     width: 100%;
-    height: 156px;
+    height: 144px;
     border-radius: 6px;
     background: #07080d;
     border: 1px solid var(--border);
@@ -293,6 +310,14 @@ HTML = """<!doctype html>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
       <span>Keys: Space pause · F face/skin · T flow track · S side-by-side · A auto-tune · D denoise · R record</span>
+    </div>
+
+    <div class="spec-card">
+      <div class="spec-head">
+        <span class="spec-title">Signal over time (filtered bands)</span>
+        <div id="wave-legend" class="wave-legend"></div>
+      </div>
+      <canvas id="wave"></canvas>
     </div>
 
     <div class="spec-card">
@@ -450,10 +475,14 @@ let state = null;
 let drag = null;
 let sendTimer = null;
 
-// Spectrogram ring state.
+// Spectrogram and waveform ring state.
 const SPEC_MAX_COLS = 120;
+const WAVE_MAX_SAMPLES = 300;
+const TRACE_COLORS = ["#38bdf8", "#22c55e", "#f59e0b", "#c084fc", "#f43f5e"];
 let specSeq = 0;
+let waveSeq = 0;
 let specCols = [];
+let waveSamples = [];
 let specRange = [0.15, 8.0];
 let specDrag = null;
 
@@ -670,7 +699,104 @@ function render(s) {
   renderPeaks(s.peaks);
   showBanner(s.warning || s.error || "");
   drawRoiOverlay(drag || s.region);
+  drawWaveform();
   drawSpectrogram();
+}
+
+function drawWaveform() {
+  const canvas = $("wave");
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(rect.width * dpr);
+  const H = Math.round(rect.height * dpr);
+  if (canvas.width !== W || canvas.height !== H) {
+    canvas.width = W;
+    canvas.height = H;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#07080d";
+  ctx.fillRect(0, 0, W, H);
+
+  const bands = state && state.bands && state.bands.length ? state.bands : (state ? [state.freq] : []);
+  const locked = state && state.locked_peaks ? state.locked_peaks : [];
+  const legend = $("wave-legend");
+  legend.innerHTML = bands.map(([lo, hi], i) => {
+    const color = TRACE_COLORS[i % TRACE_COLORS.length];
+    const peak = locked[i];
+    const label = peak
+      ? `${peak.toFixed(2)} Hz (${Math.round(peak * 60)}/min)`
+      : `${lo.toFixed(2)}–${hi.toFixed(2)} Hz`;
+    return `<span class="wave-key"><span class="wave-swatch" style="background:${color}"></span>${label}</span>`;
+  }).join("");
+
+  // Subtle horizontal center line & vertical 1-second grid.
+  const padY = Math.round(12 * dpr);
+  const midY = H / 2;
+  ctx.strokeStyle = "rgba(139, 149, 171, 0.22)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, midY);
+  ctx.lineTo(W, midY);
+  ctx.stroke();
+
+  if (waveSamples.length < 2) return;
+  const tEnd = waveSamples[waveSamples.length - 1].t;
+  const windowSec = 10.0;
+  const tStart = tEnd - windowSec;
+  const tToX = (t) => ((t - tStart) / windowSec) * W;
+
+  ctx.strokeStyle = "rgba(139, 149, 171, 0.12)";
+  ctx.fillStyle = "#6b7280";
+  ctx.font = `${Math.round(10 * dpr)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.textBaseline = "bottom";
+  ctx.textAlign = "left";
+  for (let sec = Math.ceil(tStart); sec <= Math.floor(tEnd); sec += 2) {
+    const x = tToX(sec);
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+    ctx.stroke();
+    ctx.fillText(`-${Math.max(0, Math.round(tEnd - sec))}s`, x + 3 * dpr, H - 2 * dpr);
+  }
+
+  const numTraces = Math.max(1, ...waveSamples.slice(-10).map((s) => s.v.length));
+  for (let ch = 0; ch < numTraces; ch++) {
+    const pts = [];
+    let peakAbs = 1e-6;
+    for (const s of waveSamples) {
+      if (s.t < tStart || ch >= s.v.length) continue;
+      const val = s.v[ch];
+      if (Math.abs(val) > peakAbs) peakAbs = Math.abs(val);
+      pts.push([tToX(s.t), val]);
+    }
+    if (pts.length < 2) continue;
+    const scale = (H / 2 - padY) / peakAbs;
+    const color = TRACE_COLORS[ch % TRACE_COLORS.length];
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = Math.max(1.5, 1.8 * dpr);
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const x = pts[i][0];
+      const y = midY - pts[i][1] * scale;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Mark local maxima (individual beats / cycles).
+    ctx.fillStyle = color;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const v = pts[i][1];
+      if (v > peakAbs * 0.35 && v >= pts[i - 1][1] && v > pts[i + 1][1]) {
+        ctx.beginPath();
+        ctx.arc(pts[i][0], midY - v * scale, 2.5 * dpr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
 }
 
 function drawSpectrogram() {
@@ -909,12 +1035,16 @@ function bindControls() {
     if (!state) return;
     specCols = [];
     specSeq = 0;
+    waveSamples = [];
+    waveSeq = 0;
     updateConfig({ face_mask: !state.face_mask }, true);
   });
   $("skin-btn").addEventListener("click", () => {
     if (!state) return;
     specCols = [];
     specSeq = 0;
+    waveSamples = [];
+    waveSeq = 0;
     updateConfig({ face_mask: true, skin_only: !state.skin_only }, true);
   });
   $("flow-btn").addEventListener("click", () => {
@@ -1092,6 +1222,7 @@ function bindRoiDrag() {
   });
   window.addEventListener("resize", () => {
     if (state) drawRoiOverlay(drag || state.region);
+    drawWaveform();
     drawSpectrogram();
   });
 }
@@ -1100,7 +1231,7 @@ async function poll() {
   try {
     const [st, sp] = await Promise.all([
       api("/api/state"),
-      api(`/api/spectrum?since=${specSeq}`),
+      api(`/api/spectrum?since=${specSeq}&wave_since=${waveSeq}`),
     ]);
     specRange = [sp.freq_min, sp.freq_max];
     if (sp.columns && sp.columns.length) {
@@ -1110,12 +1241,19 @@ async function poll() {
       }
       specSeq = sp.seq;
     }
+    if (sp.waveform && sp.waveform.length) {
+      for (const sample of sp.waveform) waveSamples.push(sample);
+      if (waveSamples.length > WAVE_MAX_SAMPLES) {
+        waveSamples = waveSamples.slice(waveSamples.length - WAVE_MAX_SAMPLES);
+      }
+      waveSeq = sp.wave_seq;
+    }
     render(st);
   } catch (_) {
     $("closed").classList.add("show");
     return;
   }
-  setTimeout(poll, 350);
+  setTimeout(poll, 160);
 }
 
 bindControls();

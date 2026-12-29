@@ -34,7 +34,7 @@ from eulerian_magnification.api import (
     _validate_region,
 )
 from eulerian_magnification.face import FaceTracker, draw_face_overlay
-from eulerian_magnification.filters import merge_bands
+from eulerian_magnification.filters import Bandpass, merge_bands
 from eulerian_magnification.io import _writer
 
 _MAX_WIDTH = 640  # keeps up with a 30 fps camera on a laptop
@@ -44,6 +44,7 @@ _HISTORY_MAX_SIDE = 160
 _SPECTRUM_BINS = 80
 _SPECTRUM_COLUMNS = 120
 _SPECTRUM_INTERVAL = 0.33
+_WAVEFORM_SAMPLES = 300
 _AUTO_SNR_MIN = 3.5
 
 _PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
@@ -150,12 +151,16 @@ class _CameraSession:
         self._latest_face_mask_small: np.ndarray | None = None
         self._skin_series: deque[tuple[float, float]] = deque(maxlen=_HISTORY_FRAMES)
 
-        # Live spectrogram & auto-tuning state.
+        # Live spectrogram, waveform, & auto-tuning state.
         self._spec_seq = 0
         self._spec_columns: deque[tuple[int, list[int]]] = deque(
             maxlen=_SPECTRUM_COLUMNS
         )
         self._spec_range: tuple[float, float] = (0.15, 8.0)
+        self._wave_seq = 0
+        self._wave_samples: deque[tuple[int, float, list[float]]] = deque(
+            maxlen=_WAVEFORM_SAMPLES
+        )
         self._peaks: list[dict[str, float]] = []
         self._locked_hz: float | None = None
         self._locked_peaks: list[float] = []
@@ -243,16 +248,23 @@ class _CameraSession:
                 "presets": list(PRESETS),
             }
 
-    def spectrum(self, since: int = 0) -> dict[str, Any]:
+    def spectrum(self, since: int = 0, wave_since: int = 0) -> dict[str, Any]:
         with self._lock:
             cols = [col for seq, col in self._spec_columns if seq > since]
+            wave = [
+                {"t": round(t, 3), "v": vals}
+                for seq, t, vals in self._wave_samples
+                if seq > wave_since
+            ]
             active = self._config.active_bands()
             return {
                 "seq": self._spec_seq,
+                "wave_seq": self._wave_seq,
                 "freq_min": self._spec_range[0],
                 "freq_max": self._spec_range[1],
                 "bins": _SPECTRUM_BINS,
                 "columns": cols,
+                "waveform": wave,
                 "peaks": list(self._peaks),
                 "locked_hz": round(self._locked_hz, 3)
                 if self._locked_hz is not None
@@ -410,6 +422,7 @@ class _CameraSession:
                 self._candidate_hits = 0
             if region_changed or face_changed:
                 self._spec_columns.clear()
+                self._wave_samples.clear()
                 self._skin_series.clear()
             self._error = None
             self._config_version += 1
@@ -763,14 +776,64 @@ class _CameraSession:
         self._capture = new_cap
         return True
 
+    def _build_wave_filters(self, cfg: _LiveConfig, fps: float) -> list[Bandpass]:
+        filters: list[Bandpass] = []
+        for lo, hi in cfg.active_bands():
+            if 0 < lo < hi < fps / 2:
+                filters.append(Bandpass(fps, lo, hi, cfg.order))
+        return filters
+
+    def _sample_signal(
+        self,
+        frame: np.ndarray,
+        gray: np.ndarray,
+        cfg: _LiveConfig,
+        fmask: np.ndarray | None,
+    ) -> float | None:
+        """Extract one 1-D raw signal sample for the live time-series waveform."""
+        if cfg.face_mask and fmask is not None:
+            sel = fmask > 0.35
+            if not sel.any():
+                return None
+            if cfg.mode == "color":
+                # Inverted green channel: hemoglobin absorption makes systolic pulse peaks point up.
+                return float(-frame[..., 1][sel].mean())
+            ys, xs = np.nonzero(sel)
+            vals = frame[..., 1][sel].astype(np.float32)
+            total = float(vals.sum())
+            return float(((xs + ys) * vals).sum() / total) if total > 0 else 0.0
+
+        patch_bgr = frame
+        patch_gray = gray
+        if cfg.region is not None:
+            x, y, w, h = cfg.region
+            patch_bgr = frame[y : y + h, x : x + w]
+            fh, fw = frame.shape[:2]
+            gh, gw = gray.shape
+            gx1 = max(0, min(gw - 1, round(x * gw / fw)))
+            gy1 = max(0, min(gh - 1, round(y * gh / fh)))
+            gx2 = max(gx1 + 1, min(gw, round((x + w) * gw / fw)))
+            gy2 = max(gy1 + 1, min(gh, round((y + h) * gh / fh)))
+            patch_gray = gray[gy1:gy2, gx1:gx2]
+        if cfg.mode == "color":
+            return float(-patch_bgr[..., 1].mean())
+        g = patch_gray.astype(np.float32)
+        total = float(g.sum())
+        if total <= 0:
+            return 0.0
+        yy, xx = np.mgrid[: g.shape[0], : g.shape[1]]
+        return float(((xx + yy) * g).sum() / total)
+
     def _run(self) -> None:
         active_camera = self._config.camera
         mag: Magnifier | None = None
+        wave_filters: list[Bandpass] = []
         face_tracker: FaceTracker | None = None
         built_version = -1
         built_fps = 0.0
         timestamps: deque[float] = deque(maxlen=30)
         warmup = 0
+        start_time = time.perf_counter()
         try:
             while not self._stop_event.is_set():
                 with self._lock:
@@ -794,7 +857,10 @@ class _CameraSession:
                             self._history.clear()
                             self._history_times.clear()
                             self._spec_columns.clear()
+                            self._wave_samples.clear()
+                            self._skin_series.clear()
                             self._locked_hz = None
+                            self._locked_peaks = []
                             self._dark_hint = None
                     else:
                         with self._lock:
@@ -895,10 +961,21 @@ class _CameraSession:
                     )
                     if version != built_version or mag is None or fps_drifted:
                         mag, warning = self._build_magnifier(cfg, measured_fps)
+                        wave_filters = self._build_wave_filters(cfg, measured_fps)
                         built_version = version
                         built_fps = measured_fps
                         with self._lock:
                             self._warning = warning
+                    if wave_filters:
+                        raw_sig = self._sample_signal(frame, gray, cfg, fmask)
+                        if raw_sig is not None:
+                            sample = np.array([raw_sig], dtype=np.float32)
+                            vals = [round(float(f(sample)[0]), 4) for f in wave_filters]
+                            with self._lock:
+                                self._wave_seq += 1
+                                self._wave_samples.append(
+                                    (self._wave_seq, now - start_time, vals)
+                                )
                     if mag is not None:
                         feed = (
                             cv2.GaussianBlur(frame, (3, 3), 0.7)
@@ -983,7 +1060,8 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
             elif path == "/api/spectrum":
                 qs = parse_qs(parsed.query)
                 since = int(qs.get("since", ["0"])[0])
-                self._send_json(session.spectrum(since=since))
+                wave_since = int(qs.get("wave_since", ["0"])[0])
+                self._send_json(session.spectrum(since=since, wave_since=wave_since))
             elif path == "/stream":
                 self.send_response(HTTPStatus.OK)
                 self.send_header(

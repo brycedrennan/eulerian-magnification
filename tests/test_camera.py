@@ -229,15 +229,23 @@ def test_live_detect_frequencies(monkeypatch):
         assert payload["peaks"]
         assert payload["peaks"][0]["hz"] == pytest.approx(1.5, abs=0.1)
 
-        # Spectrogram endpoint returns columns and supports incremental `?since=`.
+        # Spectrogram + live waveform endpoint returns columns and filtered time-series samples.
         _, spec = _http_json(f"{url}api/spectrum")
         assert spec["seq"] >= 1
+        assert spec["wave_seq"] >= 20
         assert spec["columns"]
         assert len(spec["columns"][-1]) == spec["bins"]
+        assert len(spec["waveform"]) >= 20
+        assert spec["waveform"][-1]["t"] > spec["waveform"][0]["t"]
+        # Waveform clearly oscillates (non-zero peak amplitude on the 1.5 Hz signal).
+        assert max(abs(s["v"][0]) for s in spec["waveform"][-30:]) > 1.0
         assert spec["locked_hz"] == pytest.approx(1.5, abs=0.15)
 
-        _, inc = _http_json(f"{url}api/spectrum?since={spec['seq']}")
+        _, inc = _http_json(
+            f"{url}api/spectrum?since={spec['seq']}&wave_since={spec['wave_seq']}"
+        )
         assert inc["seq"] >= spec["seq"]
+        assert inc["wave_seq"] >= spec["wave_seq"]
         assert len(inc["columns"]) < len(spec["columns"]) or len(spec["columns"]) == 1
 
         # Auto-tune honed the frequency band tightly around 1.5 Hz.
