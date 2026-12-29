@@ -10,6 +10,8 @@ import numpy as np
 _MODEL_PATH = Path(__file__).parent / "models" / "face_detection_yunet_2023mar.onnx"
 _DETECT_MAX_SIDE = 320
 
+_SkinModel = tuple[float, float, float, float]
+
 
 @dataclass(frozen=True)
 class Face:
@@ -31,6 +33,14 @@ class Face:
     @property
     def area(self) -> float:
         return self.box[2] * self.box[3]
+
+
+def _adaptive_alpha(base: float, disp_frac: float) -> float:
+    """Damp tiny detector/pixel jitter when still while tracking real motion fast."""
+    if base >= 1.0:
+        return 1.0
+    t = min(1.0, max(0.0, (disp_frac - 0.005) / 0.035))
+    return base * (0.15 + 0.85 * t)
 
 
 def _blend_pt(
@@ -61,9 +71,49 @@ def _blend_face(old: Face, new: Face, alpha: float) -> Face:
     )
 
 
+def _blend_skin_model(old: _SkinModel, new: _SkinModel, alpha: float) -> _SkinModel:
+    return (
+        (1.0 - alpha) * old[0] + alpha * new[0],
+        (1.0 - alpha) * old[1] + alpha * new[1],
+        (1.0 - alpha) * old[2] + alpha * new[2],
+        (1.0 - alpha) * old[3] + alpha * new[3],
+    )
+
+
+def _clean_skin_components(binary: np.ndarray, min_area: int) -> np.ndarray:
+    """Drop tiny detached skin islands while keeping primary facial skin regions."""
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary)
+    if num_labels <= 1:
+        return binary
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    threshold = max(min_area, int(0.08 * int(areas.max())))
+    keep = np.zeros(num_labels, dtype=np.uint8)
+    keep[1:] = (areas >= threshold).astype(np.uint8)
+    return keep[labels.astype(np.intp, copy=False)]
+
+
+def _smooth_contour(contour: np.ndarray, passes: int = 2) -> np.ndarray:
+    """Periodically smooth a closed pixel contour to remove staircase jitter."""
+    pts = contour[:, 0, :].astype(np.float32)
+    n = len(pts)
+    if n < 12:
+        return contour
+    half = min(6, max(2, n // 24))
+    kernel = np.ones(2 * half + 1, dtype=np.float32) / (2 * half + 1)
+    for _ in range(passes):
+        padded = np.pad(pts, ((half, half), (0, 0)), mode="wrap")
+        pts = np.column_stack(
+            [
+                np.convolve(padded[:, 0], kernel, mode="valid"),
+                np.convolve(padded[:, 1], kernel, mode="valid"),
+            ]
+        )
+    return np.round(pts).astype(np.int32).reshape(-1, 1, 2)
+
+
 def _sample_skin_model(
     ycrcb: np.ndarray, face: Face, ox: int, oy: int
-) -> tuple[float, float, float, float] | None:
+) -> _SkinModel | None:
     """Estimate (cr_med, cb_med, cr_scale, cb_scale) from forehead and cheek anchor patches."""
     h, w = ycrcb.shape[:2]
     re_x, re_y = face.right_eye[0] - ox, face.right_eye[1] - oy
@@ -109,26 +159,29 @@ def _sample_skin_model(
     return cr_med, cb_med, cr_scale, cb_scale
 
 
-def build_face_mask(
+def _build_face_mask_and_models(
     frame: np.ndarray,
     faces: list[Face],
     *,
     skin: bool = True,
-) -> np.ndarray:
-    """Build a feathered [0, 1] float32 mask for detected face boundaries (and optional skin).
-
-    When `skin=True`, punches out eyes and mouth and gates pixels to an adaptive YCrCb
-    skin model calibrated directly from each face's forehead and cheeks.
-    """
+    prev_models: list[_SkinModel | None] | None = None,
+    model_alpha: float = 1.0,
+) -> tuple[np.ndarray, list[_SkinModel | None]]:
     height, width = frame.shape[:2]
     full_mask = np.zeros((height, width), dtype=np.float32)
+    models: list[_SkinModel | None] = []
     if not faces:
-        return full_mask
+        return full_mask, models
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    for face in faces:
+    for idx, face in enumerate(faces):
+        prev_model = (
+            prev_models[idx]
+            if prev_models is not None and idx < len(prev_models)
+            else None
+        )
         fx, fy, fw, fh = face.box
         if fw < 12 or fh < 12:
+            models.append(prev_model)
             continue
         pad = max(8, round(0.15 * max(fw, fh)))
         x1 = max(0, math.floor(fx) - pad)
@@ -137,6 +190,7 @@ def build_face_mask(
         y2 = min(height, math.ceil(fy + fh) + pad)
         cw, ch = x2 - x1, y2 - y1
         if cw < 8 or ch < 8:
+            models.append(prev_model)
             continue
 
         # 1. Rotated face-boundary oval aligned to eye line.
@@ -154,6 +208,7 @@ def build_face_mask(
         cv2.ellipse(oval, (cx, cy), axes, angle, 0, 360, (1.0,), -1)
 
         local = oval
+        used_model = prev_model
         if skin:
             # 2. Exclude blinking eyes and moving mouth.
             iod = max(8.0, math.hypot(le_x - re_x, le_y - re_y))
@@ -169,32 +224,68 @@ def build_face_mask(
             mouth_axes = (max(4, round(0.62 * mouth_w)), max(3, round(0.16 * iod)))
             cv2.ellipse(local, mouth_center, mouth_axes, angle, 0, 360, (0.0,), -1)
 
-            # 3. Adaptive per-face YCrCb skin probability.
+            # 3. Pre-blur crop before adaptive YCrCb classification to kill camera grain.
+            min_side = min(fw, fh)
+            pre_sigma = min(5.5, max(1.8, 0.02 * min_side))
             crop_ycrcb = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2YCrCb)
-            model = _sample_skin_model(crop_ycrcb, face, x1, y1)
-            if model is not None:
-                cr0, cb0, s_cr, s_cb = model
+            crop_ycrcb = cv2.GaussianBlur(crop_ycrcb, (0, 0), pre_sigma)
+            raw_model = _sample_skin_model(crop_ycrcb, face, x1, y1)
+            if raw_model is not None:
+                used_model = (
+                    _blend_skin_model(prev_model, raw_model, model_alpha)
+                    if prev_model is not None and model_alpha < 1.0
+                    else raw_model
+                )
+            if used_model is not None:
+                cr0, cb0, s_cr, s_cb = used_model
                 y_ch = crop_ycrcb[..., 0].astype(np.float32)
                 cr = crop_ycrcb[..., 1].astype(np.float32)
                 cb = crop_ycrcb[..., 2].astype(np.float32)
                 d2 = ((cr - cr0) / s_cr) ** 2 + ((cb - cb0) / s_cb) ** 2
-                skin_prob = np.exp(-0.5 * np.maximum(0.0, d2 - 0.6) ** 2)
+                skin_prob = np.exp(-0.5 * np.maximum(0.0, d2 - 0.7) ** 2)
                 # Suppress extreme shadows (hair/glasses) and specular highlights.
                 luma_ok = np.clip((y_ch - 18.0) / 20.0, 0.0, 1.0) * np.clip(
                     (250.0 - y_ch) / 15.0, 0.0, 1.0
                 )
                 skin_prob = (skin_prob * luma_ok).astype(np.float32)
-                # Morphological cleanup to fill tiny pores and remove isolated specks.
-                skin_bin = (skin_prob > 0.35).astype(np.uint8)
-                skin_bin = cv2.morphologyEx(skin_bin, cv2.MORPH_CLOSE, kernel)
-                skin_bin = cv2.morphologyEx(skin_bin, cv2.MORPH_OPEN, kernel)
-                local = local * np.minimum(skin_prob, skin_bin.astype(np.float32))
+                # Continuous float32 morphology avoids hard binary threshold flicker.
+                k = max(5, min(15, round(0.055 * min_side) | 1))
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+                skin_soft = cv2.morphologyEx(skin_prob, cv2.MORPH_CLOSE, kernel)
+                skin_soft = cv2.morphologyEx(skin_soft, cv2.MORPH_OPEN, kernel)
+                # Drop detached specks outside primary skin regions without hardening the boundary.
+                keep = _clean_skin_components(
+                    (skin_soft > 0.2).astype(np.uint8),
+                    min_area=max(24, int(0.015 * fw * fh)),
+                )
+                keep = cv2.dilate(keep, kernel)
+                skin_sigma = min(6.0, max(2.0, 0.025 * min_side))
+                skin_soft = cv2.GaussianBlur(
+                    (skin_soft * keep.astype(np.float32)), (0, 0), skin_sigma
+                )
+                local = local * skin_soft
 
-        sigma = min(4.5, max(2.0, 0.02 * min(fw, fh)))
+        models.append(used_model)
+        sigma = min(5.0, max(2.0, 0.022 * min(fw, fh)))
         local = cv2.GaussianBlur(local, (0, 0), sigma)
         np.maximum(full_mask[y1:y2, x1:x2], local, out=full_mask[y1:y2, x1:x2])
 
-    return np.clip(full_mask, 0.0, 1.0)
+    return np.clip(full_mask, 0.0, 1.0), models
+
+
+def build_face_mask(
+    frame: np.ndarray,
+    faces: list[Face],
+    *,
+    skin: bool = True,
+) -> np.ndarray:
+    """Build a feathered [0, 1] float32 mask for detected face boundaries (and optional skin).
+
+    When `skin=True`, punches out eyes and mouth and gates pixels to an adaptive YCrCb
+    skin model calibrated directly from each face's forehead and cheeks.
+    """
+    mask, _ = _build_face_mask_and_models(frame, faces, skin=skin)
+    return mask
 
 
 def draw_face_overlay(
@@ -203,19 +294,24 @@ def draw_face_overlay(
     *,
     color: tuple[int, int, int] = (248, 189, 56),
 ) -> np.ndarray:
-    """Draw anti-aliased contours around the active face/skin mask boundary."""
+    """Draw smooth anti-aliased contours around the active face/skin mask boundary."""
     out = frame.copy()
     binary = (mask >= 0.4).astype(np.uint8)
-    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if contours:
-        cv2.drawContours(out, contours, -1, color, 2, lineType=cv2.LINE_AA)
+    min_outer = max(64.0, 0.0015 * mask.size)
+    min_hole = max(36.0, 0.0005 * mask.size)
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outer = [_smooth_contour(c) for c in contours if cv2.contourArea(c) >= min_outer]
+    if outer:
+        cv2.drawContours(out, outer, -1, color, 2, lineType=cv2.LINE_AA)
     # Also draw inner cutout contours (eyes/mouth) subtly when present.
     all_contours, hierarchy = cv2.findContours(
-        binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+        binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
     )
     if hierarchy is not None:
         holes = [
-            c for c, h in zip(all_contours, hierarchy[0], strict=True) if h[3] != -1
+            _smooth_contour(c)
+            for c, h in zip(all_contours, hierarchy[0], strict=True)
+            if h[3] != -1 and cv2.contourArea(c) >= min_hole
         ]
         if holes:
             cv2.drawContours(out, holes, -1, color, 1, lineType=cv2.LINE_AA)
@@ -225,8 +321,9 @@ def draw_face_overlay(
 class FaceTracker:
     """Stateful real-time face detector and adaptive skin masker.
 
-    Uses OpenCV's bundled YuNet ONNX detector (zero extra dependencies) with temporal
-    EMA smoothing so face boundaries stay steady across frames.
+    Uses OpenCV's bundled YuNet ONNX detector (zero extra dependencies) with adaptive
+    temporal smoothing on landmarks, skin color models, and the rendered mask so face
+    boundaries stay calm when still and track cleanly on motion.
     """
 
     def __init__(
@@ -252,6 +349,11 @@ class FaceTracker:
         self._detector: cv2.FaceDetectorYN | None = None
         self._input_size: tuple[int, int] = (0, 0)
         self._faces: list[Face] = []
+        self._skin_models: list[_SkinModel | None] = []
+        self._prev_mask: np.ndarray | None = None
+        self._prev_center: tuple[float, float] | None = None
+        self._last_skin: bool | None = None
+        self._motion_frac: float = 0.0
         self._missed = 0
         self._frame_count = 0
 
@@ -313,12 +415,15 @@ class FaceTracker:
         self, frame: np.ndarray, *, skin: bool = True
     ) -> tuple[np.ndarray, list[Face]]:
         """Update tracked faces for `frame` and return `(mask, faces)`."""
+        prev_faces = self._faces
+        disp_frac = 0.0
         if self._frame_count % self._detect_every == 0 or not self._faces:
             detected = self.detect(frame)
             if detected:
                 self._missed = 0
                 if self._faces:
                     smoothed: list[Face] = []
+                    aligned_models: list[_SkinModel | None] = []
                     used: set[int] = set()
                     for new in detected:
                         nx, ny = new.center
@@ -334,23 +439,98 @@ class FaceTracker:
                                 best_idx = idx
                         if best_idx != -1:
                             used.add(best_idx)
-                            smoothed.append(
-                                _blend_face(self._faces[best_idx], new, self._smooth)
+                            old = self._faces[best_idx]
+                            size = max(old.box[2], old.box[3], 1.0)
+                            move = max(
+                                best_dist,
+                                abs(new.box[2] - old.box[2]),
+                                abs(new.box[3] - old.box[3]),
+                            )
+                            face_disp = move / size
+                            disp_frac = max(disp_frac, face_disp)
+                            alpha = _adaptive_alpha(self._smooth, face_disp)
+                            smoothed.append(_blend_face(old, new, alpha))
+                            aligned_models.append(
+                                self._skin_models[best_idx]
+                                if best_idx < len(self._skin_models)
+                                else None
                             )
                         else:
                             smoothed.append(new)
+                            aligned_models.append(None)
                     self._faces = smoothed
+                    self._skin_models = aligned_models
                 else:
                     self._faces = detected
+                    self._skin_models = [None] * len(detected)
             else:
                 self._missed += 1
                 if self._missed > self._hold_frames:
                     self._faces = []
+                    self._skin_models = []
+                    self._prev_mask = None
+                    self._prev_center = None
         self._frame_count += 1
-        return build_face_mask(frame, self._faces, skin=skin), list(self._faces)
+        self._motion_frac = max(disp_frac, self._motion_frac * 0.7)
+
+        model_alpha = 0.08 if self._smooth < 1.0 else 1.0
+        raw_mask, self._skin_models = _build_face_mask_and_models(
+            frame,
+            self._faces,
+            skin=skin,
+            prev_models=self._skin_models,
+            model_alpha=model_alpha,
+        )
+
+        # Motion-compensated temporal mask smoothing removes per-frame skin boundary buzz.
+        if (
+            self._smooth < 1.0
+            and self._faces
+            and self._prev_mask is not None
+            and self._prev_mask.shape == raw_mask.shape
+            and self._last_skin == skin
+        ):
+            prior = self._prev_mask
+            if (
+                len(self._faces) == 1
+                and len(prev_faces) == 1
+                and self._prev_center is not None
+            ):
+                dx = self._faces[0].center[0] - self._prev_center[0]
+                dy = self._faces[0].center[1] - self._prev_center[1]
+                if abs(dx) > 0.05 or abs(dy) > 0.05:
+                    mat = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
+                    prior = cv2.warpAffine(
+                        prior,
+                        mat,
+                        (raw_mask.shape[1], raw_mask.shape[0]),
+                        flags=cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_CONSTANT,
+                        borderValue=0.0,
+                    )
+            mask_alpha = (
+                _adaptive_alpha(0.55, self._motion_frac)
+                if len(self._faces) == 1
+                else 0.35
+            )
+            mask = np.clip(
+                (1.0 - mask_alpha) * prior + mask_alpha * raw_mask, 0.0, 1.0
+            ).astype(np.float32)
+        else:
+            mask = raw_mask
+
+        self._prev_mask = mask if self._faces else None
+        self._prev_center = self._faces[0].center if len(self._faces) == 1 else None
+        self._last_skin = skin
+        return mask, list(self._faces)
 
     def reset(self) -> None:
         self._faces = []
+        self._skin_models = []
+        self._prev_mask = None
+        self._prev_center = None
+        self._last_skin = None
+        self._motion_frac = 0.0
         self._missed = 0
         self._frame_count = 0
 

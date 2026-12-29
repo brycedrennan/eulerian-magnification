@@ -1,3 +1,4 @@
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -115,6 +116,66 @@ def test_face_tracker_on_local_face_video():
     assert 0.1 < (mask > 0.4).mean() < 0.7
     re_x, re_y = round(faces[0].right_eye[0]), round(faces[0].right_eye[1])
     assert mask[re_y, re_x] < 0.15
+
+
+def test_face_tracker_stabilizes_noisy_skin_mask_and_tracks_motion(monkeypatch):
+    frame, f0 = _synthetic_face_frame()
+    rng = np.random.default_rng(7)
+
+    raw_tracker = FaceTracker(detect_every=1, smooth=1.0)
+    stab_tracker = FaceTracker(detect_every=2, smooth=0.4)
+
+    def _jitter(face: Face) -> Face:
+        dx, dy = rng.normal(0.0, 1.0, 2)
+        return Face(
+            box=(face.box[0] + dx, face.box[1] + dy, face.box[2], face.box[3]),
+            right_eye=(face.right_eye[0] + dx, face.right_eye[1] + dy),
+            left_eye=(face.left_eye[0] + dx, face.left_eye[1] + dy),
+            nose=(face.nose[0] + dx, face.nose[1] + dy),
+            right_mouth=(face.right_mouth[0] + dx, face.right_mouth[1] + dy),
+            left_mouth=(face.left_mouth[0] + dx, face.left_mouth[1] + dy),
+            score=face.score,
+        )
+
+    raw_masks = []
+    stab_masks = []
+    for _ in range(20):
+        noisy = np.clip(
+            frame.astype(np.float32) + rng.normal(0.0, 10.0, frame.shape), 0, 255
+        ).astype(np.uint8)
+        jf = _jitter(f0)
+        monkeypatch.setattr(raw_tracker, "detect", lambda _f, face=jf: [face])
+        monkeypatch.setattr(stab_tracker, "detect", lambda _f, face=jf: [face])
+        m_raw, _ = raw_tracker.update(noisy, skin=True)
+        m_stab, _ = stab_tracker.update(noisy, skin=True)
+        raw_masks.append(m_raw)
+        stab_masks.append(m_stab)
+
+    raw_diff = float(
+        np.mean([np.abs(a - b).mean() for a, b in itertools.pairwise(raw_masks)])
+    )
+    stab_diff = float(
+        np.mean([np.abs(a - b).mean() for a, b in itertools.pairwise(stab_masks)])
+    )
+    assert stab_diff < raw_diff * 0.25
+
+    # When the face moves significantly, motion-compensated blending follows promptly.
+    shifted_frame = np.roll(frame, 30, axis=1)
+    shifted_face = Face(
+        box=(f0.box[0] + 30.0, f0.box[1], f0.box[2], f0.box[3]),
+        right_eye=(f0.right_eye[0] + 30.0, f0.right_eye[1]),
+        left_eye=(f0.left_eye[0] + 30.0, f0.left_eye[1]),
+        nose=(f0.nose[0] + 30.0, f0.nose[1]),
+        right_mouth=(f0.right_mouth[0] + 30.0, f0.right_mouth[1]),
+        left_mouth=(f0.left_mouth[0] + 30.0, f0.left_mouth[1]),
+        score=f0.score,
+    )
+    monkeypatch.setattr(stab_tracker, "detect", lambda _f: [shifted_face])
+    for _ in range(6):
+        moved_mask, _ = stab_tracker.update(shifted_frame, skin=True)
+    # New forehead location (x=150, y=88) is active; old left cheek edge (x=76, y=128) cleared.
+    assert moved_mask[88, 150] > 0.65
+    assert moved_mask[128, 76] < 0.15
 
 
 def test_face_tracker_validates_arguments():
