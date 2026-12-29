@@ -16,7 +16,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -62,6 +62,62 @@ _PRESET_SEARCH_RANGES: dict[str, tuple[float, float]] = {
 }
 
 _BREATH_BAND: tuple[float, float] = (0.14, 0.58)
+_RECONNECT_DELAYS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.0)
+
+CameraSource = int | str
+
+
+def _parse_camera_source(raw: int | str) -> CameraSource:
+    if isinstance(raw, bool):
+        raise TypeError("camera must be an index (0, 1, ...) or stream URL")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError("camera index must be non-negative")
+        return raw
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("camera source cannot be empty")
+    if text.isdigit():
+        return int(text)
+    if text.startswith("-") and text[1:].isdigit():
+        raise ValueError("camera index must be non-negative")
+    return text
+
+
+def _redact_source(source: CameraSource) -> str:
+    """Hide any username/password embedded in an RTSP/HTTP camera URL."""
+    if isinstance(source, int):
+        return str(source)
+    parts = urlsplit(source)
+    if parts.username is None and parts.password is None:
+        return source
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"***@{host}:{parts.port}" if parts.port else f"***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _is_network_stream(source: CameraSource) -> bool:
+    return isinstance(source, str) and "://" in source
+
+
+def _open_capture(source: CameraSource) -> cv2.VideoCapture:
+    is_rtsp = isinstance(source, str) and source.lower().startswith(
+        ("rtsp://", "rtsps://")
+    )
+    prev_opts = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
+    if is_rtsp and prev_opts is None:
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+    try:
+        cap = cv2.VideoCapture(source)
+    finally:
+        if is_rtsp and prev_opts is None:
+            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+    if isinstance(source, str) and cap.isOpened():
+        with suppress(cv2.error, AttributeError):
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return cap
 
 
 @dataclass
@@ -91,7 +147,7 @@ class _LiveConfig:
     auto_tune: bool = True
     denoise: bool = True
     auto_range: tuple[float, float] = (0.15, 6.0)
-    camera: int = 0
+    camera: CameraSource = 0
     max_width: int = _MAX_WIDTH
 
     def active_bands(self) -> list[tuple[float, float]]:
@@ -266,7 +322,9 @@ class _CameraSession:
                 "snr": round(self._snr, 1),
                 "motion_artifact": self._motion_artifact,
                 "peaks": list(self._peaks),
-                "camera": c.camera,
+                "camera": c.camera
+                if isinstance(c.camera, int)
+                else _redact_source(c.camera),
                 "cameras": self._cameras,
                 "max_width": c.max_width,
                 "fps": round(self._fps, 2) if self._fps > 0 else None,
@@ -405,9 +463,9 @@ class _CameraSession:
                     new_region = _validate_region(box, shape)
                 region_changed = new_region != c.region
 
-            new_camera = int(patch.get("camera", c.camera))
-            if new_camera < 0:
-                raise ValueError("camera index must be non-negative")
+            new_camera = (
+                _parse_camera_source(patch["camera"]) if "camera" in patch else c.camera
+            )
 
             new_auto = (
                 bool(patch["auto_tune"])
@@ -971,16 +1029,36 @@ class _CameraSession:
                 self._want_recording = False
                 self._error = str(error)
 
-    def _switch_camera(self, index: int) -> bool:
-        new_cap = cv2.VideoCapture(index)
+    def _switch_camera(self, source: CameraSource) -> bool:
+        new_cap = _open_capture(source)
         if not new_cap.isOpened():
             new_cap.release()
             with self._lock:
-                self._error = f"can't open camera {index}"
+                self._error = f"can't open camera {_redact_source(source)}"
             return False
         self._capture.release()
         self._capture = new_cap
         return True
+
+    def _reconnect_stream(self, source: CameraSource) -> np.ndarray | None:
+        """Retry opening a network stream after a transient Wi-Fi/RTSP hiccup."""
+        label = _redact_source(source)
+        with self._lock:
+            self._warning = f"Stream interrupted ({label}) — reconnecting…"
+        for delay in _RECONNECT_DELAYS:
+            if self._stop_event.wait(delay):
+                return None
+            self._capture.release()
+            new_cap = _open_capture(source)
+            if new_cap.isOpened():
+                ok, frame = new_cap.read()
+                if ok and frame is not None:
+                    self._capture = new_cap
+                    with self._lock:
+                        self._warning = None
+                    return frame
+            new_cap.release()
+        return None
 
     def _build_wave_filters(self, cfg: _LiveConfig, fps: float) -> list[Bandpass]:
         filters: list[Bandpass] = []
@@ -1098,9 +1176,27 @@ class _CameraSession:
 
                 ok, frame = self._capture.read()
                 if not ok:
-                    self._fatal = OSError("the camera stopped sending video")
-                    self._stop_event.set()
-                    break
+                    if _is_network_stream(active_camera):
+                        recovered = self._reconnect_stream(active_camera)
+                        if recovered is not None:
+                            frame = recovered
+                            timestamps.clear()
+                            mag = None
+                            breath_mag = None
+                            prev_gray = None
+                            prev_face_center = None
+                        elif self._stop_event.is_set():
+                            break
+                        else:
+                            self._fatal = OSError(
+                                f"lost connection to {_redact_source(active_camera)}"
+                            )
+                            self._stop_event.set()
+                            break
+                    else:
+                        self._fatal = OSError("the camera stopped sending video")
+                        self._stop_event.set()
+                        break
 
                 frame = _downscale(frame, max_width)
                 now = time.perf_counter()
@@ -1120,16 +1216,21 @@ class _CameraSession:
                     )
 
                 warmup += 1
-                if warmup == 10:
+                if warmup == 10 and isinstance(active_camera, int):
                     _lock_exposure(self._capture)
                 if warmup >= 15:
                     dark = float(gray.mean()) < 1.0
-                    hint = (
-                        f"Camera {active_camera} looks completely dark — try switching "
-                        "cameras above (on macOS, index 0 is often iPhone Continuity Camera)."
-                        if dark
-                        else None
-                    )
+                    if dark:
+                        hint = (
+                            f"Stream {_redact_source(active_camera)} looks completely dark."
+                            if isinstance(active_camera, str)
+                            else (
+                                f"Camera {active_camera} looks completely dark — try switching "
+                                "cameras above (on macOS, index 0 is often iPhone Continuity Camera)."
+                            )
+                        )
+                    else:
+                        hint = None
                     with self._lock:
                         self._dark_hint = hint
 
@@ -1535,7 +1636,7 @@ def magnify_camera(
     amplification: float | None = None,
     mode: Mode = "motion",
     *,
-    camera: int | None = None,
+    camera: CameraSource | None = None,
     output: str | Path | None = None,
     max_width: int = _MAX_WIDTH,
     port: int = 0,
@@ -1543,15 +1644,16 @@ def magnify_camera(
     on_ready: Callable[[str], object] | None = None,
     auto_tune: bool = True,
     denoise: bool = True,
+    preset: str | None = None,
     **options,
 ) -> int:
-    """Launch a real-time browser UI for live webcam magnification.
+    """Launch a real-time browser UI for live webcam or IP/RTSP camera magnification.
 
     Works on macOS, Windows, and Linux — including with `opencv-python-headless`.
-    When `camera` is None, prefers the built-in camera (skipping iPhone Continuity Camera
-    on macOS). Shows a live waterfall spectrogram, automatically hones onto up to three
-    strong repeating rhythms (`auto_tune`), suppresses flat-background webcam noise
-    (`denoise`), and supports live ROI selection and recording. Returns frames processed.
+    Pass a local camera index (`0`, `1`, ...) or a network stream URL such as a Reolink
+    RTSP feed (`rtsp://user:pass@192.168.1.x:554/h264Preview_01_main`). When `camera` is
+    None, prefers the built-in camera (skipping iPhone Continuity Camera on macOS).
+    Returns frames processed.
     """
     if not 0 < freq[0] < freq[1]:
         raise ValueError(
@@ -1569,9 +1671,9 @@ def magnify_camera(
         if out_path.is_dir() or not out_path.parent.is_dir():
             raise OSError(f"can't write video: {out_path}")
 
-    resolved_camera = default_camera() if camera is None else camera
-    if resolved_camera < 0:
-        raise ValueError(f"camera index must be non-negative, got {resolved_camera}")
+    resolved_camera: CameraSource = (
+        default_camera() if camera is None else _parse_camera_source(camera)
+    )
 
     default_amp = 50.0 if mode == "color" else 20.0
     config = _LiveConfig(
@@ -1590,15 +1692,28 @@ def magnify_camera(
         region=_validate_region(options["region"]) if options.get("region") else None,
         auto_tune=auto_tune,
         denoise=denoise,
+        auto_range=_PRESET_SEARCH_RANGES.get(preset, (0.15, 6.0))
+        if preset
+        else (0.15, 6.0),
+        active_preset=preset,
+        face_mask=preset in ("pulse", "vitals"),
+        track_motion=preset in ("pulse", "vitals"),
+        vitals=preset == "vitals",
         camera=resolved_camera,
         max_width=max_width,
     )
 
-    capture = cv2.VideoCapture(resolved_camera)
+    capture = _open_capture(resolved_camera)
     if not capture.isOpened():
         capture.release()
+        label = _redact_source(resolved_camera)
+        if _is_network_stream(resolved_camera):
+            raise OSError(
+                f"can't open stream {label}: check the URL, password, network reachability, "
+                "and that RTSP is enabled on the camera"
+            )
         raise OSError(
-            f"can't open camera {resolved_camera}: check that it is connected, not in use, "
+            f"can't open camera {label}: check that it is connected, not in use, "
             "and that this program is allowed to use it"
         )
 

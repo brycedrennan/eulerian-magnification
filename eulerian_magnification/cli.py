@@ -275,8 +275,10 @@ def camera(
     side_by_side: SideBySide = False,
     stabilize: Stabilize = False,
     camera: Annotated[
-        int | None,
-        typer.Option(help="Which camera, counting from 0 (default: built-in camera)."),
+        str | None,
+        typer.Option(
+            help="Camera index (0, 1, ...) or RTSP/stream URL (default: built-in camera)."
+        ),
     ] = None,
     output: Annotated[
         Path | None,
@@ -299,7 +301,7 @@ def camera(
         ),
     ] = False,
 ) -> None:
-    """Open a real-time browser UI for live webcam magnification."""
+    """Open a real-time browser UI for live webcam or IP/RTSP camera magnification."""
     with _plain_messages():
         if preset is None and freq is None:
             resolved_freq: tuple[float, float] = (0.4, 3.0)
@@ -318,13 +320,18 @@ def camera(
             extra["port"] = port
         if no_browser:
             extra["open_browser"] = False
+        if preset is not None:
+            extra["preset"] = preset
+        parsed_cam: int | str | None = (
+            int(camera) if camera is not None and camera.isdigit() else camera
+        )
         magnify_camera(
             resolved_freq,
             resolved_amp,
             mode,
             side_by_side=side_by_side,
             stabilize=stabilize,
-            camera=camera,
+            camera=parsed_cam,
             on_ready=lambda url: typer.echo(f"Live UI: {url} (press Ctrl-C to quit)"),
             **extra,
         )

@@ -120,6 +120,23 @@ def test_camera_options(monkeypatch):
         )
     ]
 
+    # RTSP stream URL + preset pass through cleanly.
+    calls.clear()
+    url = "rtsp://admin:pass@192.168.1.50:554/h264Preview_01_main"
+    res = runner.invoke(app, ["camera", "--camera", url, "--preset", "baby-breathing"])
+    assert res.exit_code == 0
+    assert calls == [
+        (
+            ((0.4, 3.0), 20, "motion"),
+            {
+                "side_by_side": False,
+                "stabilize": False,
+                "camera": url,
+                "preset": "baby-breathing",
+            },
+        )
+    ]
+
 
 def test_version_and_frequency_options(tmp_path):
     ver = runner.invoke(app, ["--version"])
@@ -293,6 +310,7 @@ def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
                 "max_width": 320,
                 "port": 8765,
                 "open_browser": False,
+                "preset": "pulse",
             },
         )
     ]

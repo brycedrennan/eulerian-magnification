@@ -434,3 +434,70 @@ def test_camera_validation_and_disconnect(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="stopped sending video"):
         em.magnify_camera((0.5, 2), open_browser=False)
     assert dying.released
+
+
+def test_rtsp_stream_url_redacts_credentials_and_reconnects(monkeypatch):
+    from eulerian_magnification.camera import _redact_source
+
+    secret_url = "rtsp://admin:SuperSecret123@192.168.1.50:554/h264Preview_01_main"
+    redacted = _redact_source(secret_url)
+    assert "SuperSecret123" not in redacted
+    assert "admin" not in redacted
+    assert redacted == "rtsp://***@192.168.1.50:554/h264Preview_01_main"
+
+    # Unreachable stream error must also redact password.
+    monkeypatch.setattr(cv2, "VideoCapture", lambda _: FakeCamera(opened=False))
+    with pytest.raises(
+        OSError, match=r"can't open stream rtsp://\*\*\*@192\.168\.1\.50"
+    ):
+        em.magnify_camera((0.4, 3.0), camera=secret_url, open_browser=False)
+
+    # Stream drops after 15 frames and auto-reconnects seamlessly.
+    monkeypatch.setattr("eulerian_magnification.camera._RECONNECT_DELAYS", (0.01, 0.01))
+    opened_sources: list[object] = []
+    caps = [
+        FakeCamera(frames=15, shape=(128, 128, 3)),
+        FakeCamera(frames=500, shape=(128, 128, 3)),
+    ]
+    clock = [0.0]
+
+    def open_cap(src):
+        opened_sources.append(src)
+        return caps.pop(0) if caps else FakeCamera(opened=False)
+
+    monkeypatch.setattr(cv2, "VideoCapture", open_cap)
+    monkeypatch.setattr(
+        "time.perf_counter",
+        lambda: (clock.__setitem__(0, clock[0] + 1 / 30), clock[0])[1],
+    )
+    monkeypatch.setattr("webbrowser.open", lambda _url: True)
+
+    ready = threading.Event()
+    url_holder: list[str] = []
+
+    def worker() -> None:
+        em.magnify_camera(
+            (0.4, 3.0),
+            camera=secret_url,
+            preset="baby-breathing",
+            open_browser=False,
+            on_ready=lambda u: (url_holder.append(u), ready.set()),
+        )
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+    url = url_holder[0]
+    try:
+        # Wait past the drop at frame 15 to verify automatic reconnect.
+        st = _wait_for_frames(url, 30)
+        assert st["camera"] == redacted
+        assert "SuperSecret123" not in json.dumps(st)
+        assert st["active_preset"] == "baby-breathing"
+        assert len(opened_sources) == 2
+        assert opened_sources == [secret_url, secret_url]
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+    assert not thread.is_alive()

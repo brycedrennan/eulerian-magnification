@@ -442,6 +442,11 @@ HTML = """<!doctype html>
       <input id="cam-idx" type="number" min="0" max="16" step="1" style="width:54px">
       <button id="cam-apply">Switch</button>
     </label>
+    <button id="stream-toggle" title="Connect to an RTSP / Reolink IP camera URL">RTSP…</button>
+    <span id="stream-box" style="display:none;align-items:center;gap:6px">
+      <input id="stream-url" type="text" placeholder="rtsp://admin:pass@192.168.1.x:554/h264Preview_01_main" style="width:290px;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font:12px ui-monospace, SFMono-Regular, Menlo, monospace">
+      <button id="stream-connect">Connect</button>
+    </span>
     <button id="record-btn" class="danger">Record</button>
     <button id="quit-btn">Quit</button>
   </div>
@@ -909,28 +914,39 @@ function render(s) {
   $("order").value = s.order;
   $("order-val").textContent = s.order;
 
+  const isStream = typeof s.camera === "string";
+  $("stream-toggle").classList.toggle("active", isStream);
+  $("stream-toggle").textContent = isStream ? "RTSP ●" : "RTSP…";
+  if (isStream) $("stream-toggle").title = s.camera;
+
   if (s.cameras && s.cameras.length) {
     const sel = $("cam-select");
-    const key = s.cameras.map((c) => `${c.index}:${c.name}`).join("|");
+    const key = s.cameras.map((c) => `${c.index}:${c.name}`).join("|") + (isStream ? `|stream:${s.camera}` : "");
     if (sel.dataset.key !== key) {
       sel.innerHTML = "";
       for (const c of s.cameras) {
         const opt = document.createElement("option");
-        opt.value = c.index;
+        opt.value = String(c.index);
         opt.textContent = `[${c.index}] ${c.name}`;
+        sel.appendChild(opt);
+      }
+      if (isStream) {
+        const opt = document.createElement("option");
+        opt.value = "__stream__";
+        opt.textContent = s.camera.length > 36 ? s.camera.slice(0, 35) + "…" : s.camera;
         sel.appendChild(opt);
       }
       sel.dataset.key = key;
     }
     sel.style.display = "";
-    sel.value = String(s.camera);
+    sel.value = isStream ? "__stream__" : String(s.camera);
     $("cam-idx").style.display = "none";
     $("cam-apply").style.display = "none";
   } else {
     $("cam-select").style.display = "none";
     $("cam-idx").style.display = "";
     $("cam-apply").style.display = "";
-    if (document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
+    if (!isStream && document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
   }
 
   $("roi-hint").textContent = s.split_pos !== null
@@ -1442,7 +1458,9 @@ function bindControls() {
     updateConfig({ order: v });
   });
   $("cam-select").addEventListener("change", () => {
-    const idx = parseInt($("cam-select").value, 10);
+    const raw = $("cam-select").value;
+    if (raw === "__stream__") return;
+    const idx = parseInt(raw, 10);
     if (Number.isFinite(idx) && idx >= 0) {
       specCols = [];
       specSeq = 0;
@@ -1460,6 +1478,28 @@ function bindControls() {
       waveSeq = 0;
       updateConfig({ camera: idx }, true);
     }
+  });
+  $("stream-toggle").addEventListener("click", () => {
+    const box = $("stream-box");
+    const show = box.style.display === "none";
+    box.style.display = show ? "inline-flex" : "none";
+    if (show) $("stream-url").focus();
+  });
+  const connectStream = () => {
+    const url = $("stream-url").value.trim();
+    if (!url) return;
+    specCols = [];
+    specSeq = 0;
+    waveSamples = [];
+    waveSeq = 0;
+    $("stream-url").value = "";
+    $("stream-box").style.display = "none";
+    updateConfig({ camera: url }, true);
+  };
+  $("stream-connect").addEventListener("click", connectStream);
+  $("stream-url").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") connectStream();
+    if (e.key === "Escape") $("stream-box").style.display = "none";
   });
 
   $("record-btn").addEventListener("click", async () => {
