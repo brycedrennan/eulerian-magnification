@@ -184,11 +184,11 @@ def discover_reolink_cameras(
         rtsp_port = int(net_port.get("rtspPort") or 554)
         rtsp_enabled = bool(net_port.get("rtspEnable", 1))
 
-        raw_channels = (
-            by_cmd.get("GetChannelstatus", {}).get("value", {}).get("channelStatus", [])
-        )
+        ch_val = by_cmd.get("GetChannelstatus", {}).get("value", {})
+        # Reolink NVRs return the channel list under "status" (some docs use "channelStatus").
+        raw_channels = ch_val.get("status") or ch_val.get("channelStatus") or []
 
-        # Standalone Reolink cameras don't return channelStatus; fall back to channel 0.
+        # Fallback for standalone Reolink cameras or older NVRs without GetChannelstatus.
         if not raw_channels:
             fallback = _post_cgi(
                 active_base,
@@ -205,20 +205,27 @@ def discover_reolink_cameras(
                 if isinstance(item, dict) and item.get("code") == 0
             }
             dev_info = fb_cmd.get("GetDevInfo", {}).get("value", {}).get("DevInfo", {})
-            osd = fb_cmd.get("GetOsd", {}).get("value", {}).get("Osd", {})
-            cam_name = (
-                osd.get("osdChannel", {}).get("name")
-                or dev_info.get("name")
-                or "Camera 1"
-            )
-            raw_channels = [
-                {
-                    "channel": 0,
-                    "online": 1,
-                    "name": cam_name,
-                    "typeInfo": dev_info.get("model", ""),
-                }
-            ]
+            ch_num = max(1, int(dev_info.get("channelNum") or 1))
+            if ch_num > 1:
+                raw_channels = [
+                    {"channel": i, "online": 1, "name": "", "typeInfo": ""}
+                    for i in range(ch_num)
+                ]
+            else:
+                osd = fb_cmd.get("GetOsd", {}).get("value", {}).get("Osd", {})
+                cam_name = (
+                    osd.get("osdChannel", {}).get("name")
+                    or dev_info.get("name")
+                    or "Camera 1"
+                )
+                raw_channels = [
+                    {
+                        "channel": 0,
+                        "online": 1,
+                        "name": cam_name,
+                        "typeInfo": dev_info.get("model", ""),
+                    }
+                ]
 
         # Batch-fetch encoding info (codec, resolution, fps) and OSD names for online channels.
         online_ids = [
@@ -229,42 +236,46 @@ def discover_reolink_cameras(
         enc_by_ch: dict[int, dict[str, Any]] = {}
         osd_by_ch: dict[int, str] = {}
         if online_ids:
-            batch: list[dict[str, Any]] = []
-            for ch_id in online_ids:
-                batch.append(
-                    {"cmd": "GetEnc", "action": 0, "param": {"channel": ch_id}}
-                )
-                batch.append(
-                    {"cmd": "GetOsd", "action": 0, "param": {"channel": ch_id}}
-                )
-            try:
-                batch_resp = _post_cgi(active_base, batch, token=token, timeout=timeout)
-                for item in batch_resp:
-                    if not isinstance(item, dict) or item.get("code") != 0:
-                        continue
-                    val = item.get("value", {})
-                    if item.get("cmd") == "GetEnc" and "Enc" in val:
-                        enc = val["Enc"]
-                        enc_by_ch[int(enc.get("channel", 0))] = enc
-                    elif item.get("cmd") == "GetOsd" and "Osd" in val:
-                        osd = val["Osd"]
-                        ch_i = int(osd.get("channel", 0))
-                        nm = str(osd.get("osdChannel", {}).get("name", "")).strip()
-                        if nm:
-                            osd_by_ch[ch_i] = nm
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-                pass
+            # Keep CGI batches modest so 16/36-channel NVRs don't reject oversized payloads.
+            for offset in range(0, len(online_ids), 8):
+                batch: list[dict[str, Any]] = []
+                for ch_id in online_ids[offset : offset + 8]:
+                    batch.append(
+                        {"cmd": "GetEnc", "action": 0, "param": {"channel": ch_id}}
+                    )
+                    batch.append(
+                        {"cmd": "GetOsd", "action": 0, "param": {"channel": ch_id}}
+                    )
+                try:
+                    batch_resp = _post_cgi(
+                        active_base, batch, token=token, timeout=timeout
+                    )
+                    for item in batch_resp:
+                        if not isinstance(item, dict) or item.get("code") != 0:
+                            continue
+                        val = item.get("value", {})
+                        if item.get("cmd") == "GetEnc" and "Enc" in val:
+                            enc = val["Enc"]
+                            enc_by_ch[int(enc.get("channel", 0))] = enc
+                        elif item.get("cmd") == "GetOsd" and "Osd" in val:
+                            osd = val["Osd"]
+                            ch_i = int(osd.get("channel", 0))
+                            nm = str(osd.get("osdChannel", {}).get("name", "")).strip()
+                            if nm:
+                                osd_by_ch[ch_i] = nm
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                    pass
 
         channels: list[ReolinkChannel] = []
         for idx, raw_ch in enumerate(raw_channels):
             ch_id = int(raw_ch.get("channel", idx))
             online = bool(raw_ch.get("online", 0))
-            name = (
-                str(raw_ch.get("name") or "").strip()
-                or osd_by_ch.get(ch_id)
-                or f"Channel {ch_id + 1}"
-            )
+            raw_name = str(raw_ch.get("name") or "").strip()
             model = str(raw_ch.get("typeInfo") or "").strip()
+            # Skip completely empty/unconnected NVR slots (offline with no model or name).
+            if not online and not model and not raw_name:
+                continue
+            name = osd_by_ch.get(ch_id) or raw_name or f"Channel {ch_id + 1}"
             main_stream = enc_by_ch.get(ch_id, {}).get("mainStream", {})
             codec = str(main_stream.get("vType") or "h264").lower()
             size = str(main_stream.get("size") or "").replace("*", "×")

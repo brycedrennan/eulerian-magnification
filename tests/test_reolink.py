@@ -24,7 +24,8 @@ def test_discover_reolink_nvr_channels_names_codecs_and_url_encoding(monkeypatch
                     "cmd": "GetChannelstatus",
                     "code": 0,
                     "value": {
-                        "channelStatus": [
+                        "count": 4,
+                        "status": [
                             {
                                 "channel": 0,
                                 "online": 1,
@@ -43,7 +44,13 @@ def test_discover_reolink_nvr_channels_names_codecs_and_url_encoding(monkeypatch
                                 "name": "Garage",
                                 "typeInfo": "",
                             },
-                        ]
+                            {
+                                "channel": 3,
+                                "online": 0,
+                                "name": "",
+                                "typeInfo": "",
+                            },
+                        ],
                     },
                 },
                 {
