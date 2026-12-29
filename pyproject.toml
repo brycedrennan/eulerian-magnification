@@ -63,6 +63,9 @@ dev = [
 [tool.setuptools]
 packages = ["eulerian_magnification"]
 
+[tool.setuptools.package-data]
+eulerian_magnification = ["models/*.onnx", "models/LICENSE.txt"]
+
 [tool.setuptools_scm]
 
 [tool.pytest]

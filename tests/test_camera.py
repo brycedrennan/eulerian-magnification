@@ -172,6 +172,18 @@ def test_live_ui_stream_controls_and_stop(monkeypatch):
         assert st["levels"] == 3
         assert st["max_width"] == 480
 
+        # Pulse preset automatically enables face + skin tracking; manual config can toggle it.
+        _, st = _http_json(f"{url}api/preset", {"name": "pulse"})
+        assert st["face_mask"] is True
+        assert st["skin_only"] is True
+        _, st = _http_json(
+            f"{url}api/config",
+            {"face_mask": False, "skin_only": False, "face_overlay": False},
+        )
+        assert st["face_mask"] is False
+        assert st["skin_only"] is False
+        assert st["face_overlay"] is False
+
         # High frequency above Nyquist produces a warning instead of crashing.
         _http_json(f"{url}api/config", {"freq": [1.0, 20.0]})
         time.sleep(0.05)

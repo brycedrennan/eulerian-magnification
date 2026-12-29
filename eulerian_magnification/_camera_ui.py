@@ -292,7 +292,7 @@ HTML = """<!doctype html>
     </div>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
-      <span>Keys: Space pause · S side-by-side · A auto-tune · D denoise · R record</span>
+      <span>Keys: Space pause · F face/skin · S side-by-side · A auto-tune · D denoise · R record</span>
     </div>
 
     <div class="spec-card">
@@ -388,6 +388,18 @@ HTML = """<!doctype html>
         <span class="mono" id="level-val"></span>
       </div>
       <input id="level" type="range" min="0" max="7" step="1">
+    </div>
+
+    <div>
+      <div class="section-title">Face &amp; skin tracking</div>
+      <div class="toggles">
+        <button id="face-btn" class="toggle-btn">Face mask</button>
+        <button id="skin-btn" class="toggle-btn">Skin only</button>
+      </div>
+      <div class="toggles" style="margin-top:6px">
+        <button id="outline-btn" class="toggle-btn">Show outline</button>
+        <span class="mono" id="face-status" style="display:flex;align-items:center;justify-content:center"></span>
+      </div>
     </div>
 
     <div>
@@ -564,6 +576,12 @@ function render(s) {
   $("mode-color").classList.toggle("active", s.mode === "color");
   $("auto-btn").classList.toggle("active", s.auto_tune);
   $("denoise-btn").classList.toggle("active", s.denoise);
+  $("face-btn").classList.toggle("active", s.face_mask);
+  $("skin-btn").classList.toggle("active", s.face_mask && s.skin_only);
+  $("outline-btn").classList.toggle("active", s.face_mask && s.face_overlay);
+  $("face-status").textContent = !s.face_mask
+    ? "Off"
+    : (s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "Searching…");
   $("side-btn").classList.toggle("active", s.side_by_side);
   $("stab-btn").classList.toggle("active", s.stabilize);
   $("pause-btn").classList.toggle("active", s.paused);
@@ -636,9 +654,11 @@ function render(s) {
     if (document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
   }
 
-  $("roi-hint").textContent = s.region
-    ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
-    : "Drag on video to magnify one region. Double-click or Esc to clear.";
+  $("roi-hint").textContent = s.face_mask
+    ? (s.skin_only ? "Face + adaptive skin mask active (excluding eyes/mouth/background)." : "Face boundary mask active.")
+    : (s.region
+      ? `ROI: x=${s.region[0]}, y=${s.region[1]}, ${s.region[2]}×${s.region[3]} — double-click or Esc to clear.`
+      : "Drag on video to magnify one region. Double-click or Esc to clear.");
 
   $("spec-status").textContent = locked.length
     ? `Auto-locked ${locked.map((hz) => `${hz.toFixed(2)} Hz`).join(" + ")} · SNR ${s.snr}×`
@@ -882,6 +902,22 @@ function bindControls() {
       updateConfig({ max_bands: parseInt(btn.dataset.maxBands, 10) }, true);
     });
   });
+  $("face-btn").addEventListener("click", () => {
+    if (!state) return;
+    specCols = [];
+    specSeq = 0;
+    updateConfig({ face_mask: !state.face_mask }, true);
+  });
+  $("skin-btn").addEventListener("click", () => {
+    if (!state) return;
+    specCols = [];
+    specSeq = 0;
+    updateConfig({ face_mask: true, skin_only: !state.skin_only }, true);
+  });
+  $("outline-btn").addEventListener("click", () => {
+    if (!state) return;
+    updateConfig({ face_mask: true, face_overlay: !state.face_overlay }, true);
+  });
   $("side-btn").addEventListener("click", () => state && updateConfig({ side_by_side: !state.side_by_side }, true));
   $("stab-btn").addEventListener("click", () => state && updateConfig({ stabilize: !state.stabilize }, true));
   $("pause-btn").addEventListener("click", () => state && updateConfig({ paused: !state.paused }, true));
@@ -951,6 +987,7 @@ function bindControls() {
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
+    else if (e.key === "f" || e.key === "F") $("face-btn").click();
     else if (e.key === "s" || e.key === "S") $("side-btn").click();
     else if (e.key === "a" || e.key === "A") $("auto-btn").click();
     else if (e.key === "d" || e.key === "D") $("denoise-btn").click();
@@ -1036,7 +1073,7 @@ function bindRoiDrag() {
       drag = null;
       specCols = [];
       specSeq = 0;
-      updateConfig({ region: box }, true);
+      updateConfig({ region: box, face_mask: false }, true);
     }
   });
   stage.addEventListener("dblclick", () => {

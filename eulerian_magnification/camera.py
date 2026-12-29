@@ -27,11 +27,13 @@ from eulerian_magnification.api import (
     PRESETS,
     Magnifier,
     Mode,
+    _blend,
     _detect_peaks,
     _peak_freq,
     _power_spectrum,
     _validate_region,
 )
+from eulerian_magnification.face import FaceTracker, draw_face_overlay
 from eulerian_magnification.filters import merge_bands
 from eulerian_magnification.io import _writer
 
@@ -66,6 +68,9 @@ class _LiveConfig:
     stabilize: bool = False
     side_by_side: bool = False
     region: tuple[int, int, int, int] | None = None
+    face_mask: bool = False
+    skin_only: bool = True
+    face_overlay: bool = True
     paused: bool = False
     auto_tune: bool = True
     denoise: bool = True
@@ -140,6 +145,8 @@ class _CameraSession:
         # Rolling small grayscale frames for live spectrogram and frequency honing.
         self._history: deque[np.ndarray] = deque(maxlen=_HISTORY_FRAMES)
         self._history_times: deque[float] = deque(maxlen=_HISTORY_FRAMES)
+        self._faces_detected = 0
+        self._latest_face_mask_small: np.ndarray | None = None
 
         # Live spectrogram & auto-tuning state.
         self._spec_seq = 0
@@ -205,6 +212,10 @@ class _CameraSession:
                 "stabilize": c.stabilize,
                 "side_by_side": c.side_by_side,
                 "region": list(c.region) if c.region is not None else None,
+                "face_mask": c.face_mask,
+                "skin_only": c.skin_only,
+                "face_overlay": c.face_overlay,
+                "faces_detected": self._faces_detected,
                 "paused": c.paused,
                 "auto_tune": c.auto_tune,
                 "denoise": c.denoise,
@@ -357,6 +368,11 @@ class _CameraSession:
                 ar = patch["auto_range"]
                 c.auto_range = (float(ar[0]), float(ar[1]))
 
+            new_face_mask = bool(patch.get("face_mask", c.face_mask))
+            new_skin_only = bool(patch.get("skin_only", c.skin_only))
+            new_face_overlay = bool(patch.get("face_overlay", c.face_overlay))
+            face_changed = new_face_mask != c.face_mask or new_skin_only != c.skin_only
+
             c.mode = new_mode
             c.freq = new_freq
             c.bands = new_bands
@@ -370,17 +386,23 @@ class _CameraSession:
             c.order = new_order
             c.stabilize = bool(patch.get("stabilize", c.stabilize))
             c.side_by_side = bool(patch.get("side_by_side", c.side_by_side))
-            c.region = new_region
+            c.region = None if new_face_mask else new_region
+            c.face_mask = new_face_mask
+            c.skin_only = new_skin_only
+            c.face_overlay = new_face_overlay
             c.paused = bool(patch.get("paused", c.paused))
             c.auto_tune = new_auto
             c.denoise = new_denoise
             c.camera = new_camera
-            if not new_auto or region_changed:
+            if not new_face_mask:
+                self._faces_detected = 0
+                self._latest_face_mask_small = None
+            if not new_auto or region_changed or face_changed:
                 self._locked_hz = None
                 self._locked_peaks = []
                 self._candidate_peaks = []
                 self._candidate_hits = 0
-            if region_changed:
+            if region_changed or face_changed:
                 self._spec_columns.clear()
             self._error = None
             self._config_version += 1
@@ -396,15 +418,17 @@ class _CameraSession:
             self._locked_peaks = []
             self._candidate_peaks = []
             self._candidate_hits = 0
-        return self.update_config(
-            {
-                "mode": cfg["mode"],
-                "freq": list(cfg["freq"]),
-                "amplification": cfg["amplification"],
-                "auto_tune": keep_auto,
-                "auto_range": list(_PRESET_SEARCH_RANGES.get(name, (0.15, 6.0))),
-            }
-        )
+        patch: dict[str, Any] = {
+            "mode": cfg["mode"],
+            "freq": list(cfg["freq"]),
+            "amplification": cfg["amplification"],
+            "auto_tune": keep_auto,
+            "auto_range": list(_PRESET_SEARCH_RANGES.get(name, (0.15, 6.0))),
+        }
+        if name == "pulse":
+            patch["face_mask"] = True
+            patch["skin_only"] = True
+        return self.update_config(patch)
 
     def set_recording(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
@@ -430,24 +454,41 @@ class _CameraSession:
             times = list(self._history_times)
             region = self._config.region
             frame_size = self._frame_size
+            face_on = self._config.face_mask
+            face_mask_small = self._latest_face_mask_small
         if len(frames) < 10 or len(times) < 2:
             return None
         elapsed = times[-1] - times[0]
         if elapsed <= 0:
             return None
         fps = (len(times) - 1) / elapsed
+        # If face masking is active and a face is tracked, isolate pixels inside the face mask.
+        face_crop = None
+        if face_on and face_mask_small is not None:
+            ys, xs = np.nonzero(face_mask_small > 0.35)
+            if len(xs) >= 8:
+                y1, y2 = int(ys.min()), int(ys.max()) + 1
+                x1, x2 = int(xs.min()), int(xs.max()) + 1
+                face_crop = (x1, y1, x2, y2, face_mask_small[y1:y2, x1:x2])
         small = []
         for gray in frames:
             patch = gray
-            if region is not None and frame_size is not None:
-                fw, fh = frame_size
-                gh, gw = gray.shape
-                x1 = max(0, min(gw - 1, round(region[0] * gw / fw)))
-                y1 = max(0, min(gh - 1, round(region[1] * gh / fh)))
-                x2 = max(x1 + 1, min(gw, round((region[0] + region[2]) * gw / fw)))
-                y2 = max(y1 + 1, min(gh, round((region[1] + region[3]) * gh / fh)))
-                patch = gray[y1:y2, x1:x2]
-            luma = patch.astype(np.float32)
+            if face_crop is not None:
+                x1, y1, x2, y2, weight = face_crop
+                if y2 <= gray.shape[0] and x2 <= gray.shape[1]:
+                    luma = gray[y1:y2, x1:x2].astype(np.float32) * weight
+                else:
+                    luma = gray.astype(np.float32)
+            else:
+                if region is not None and frame_size is not None:
+                    fw, fh = frame_size
+                    gh, gw = gray.shape
+                    x1 = max(0, min(gw - 1, round(region[0] * gw / fw)))
+                    y1 = max(0, min(gh - 1, round(region[1] * gh / fh)))
+                    x2 = max(x1 + 1, min(gw, round((region[0] + region[2]) * gw / fw)))
+                    y2 = max(y1 + 1, min(gh, round((region[1] + region[3]) * gh / fh)))
+                    patch = gray[y1:y2, x1:x2]
+                luma = patch.astype(np.float32)
             while max(luma.shape) > 64:
                 luma = cv2.pyrDown(luma)
             small.append(luma)
@@ -649,8 +690,8 @@ class _CameraSession:
                 cfg.amplification,
                 cfg.mode,
                 stabilize=cfg.stabilize,
-                side_by_side=cfg.side_by_side,
-                region=cfg.region,
+                side_by_side=cfg.side_by_side and not cfg.face_mask,
+                region=None if cfg.face_mask else cfg.region,
                 **options,
             )
         except ValueError as error:
@@ -706,6 +747,7 @@ class _CameraSession:
     def _run(self) -> None:
         active_camera = self._config.camera
         mag: Magnifier | None = None
+        face_tracker: FaceTracker | None = None
         built_version = -1
         built_fps = 0.0
         timestamps: deque[float] = deque(maxlen=30)
@@ -783,6 +825,28 @@ class _CameraSession:
                     else 0.0
                 )
 
+                fmask: np.ndarray | None = None
+                if cfg.face_mask:
+                    if face_tracker is None:
+                        face_tracker = FaceTracker(detect_every=3)
+                    fmask, detected_faces = face_tracker.update(
+                        frame, skin=cfg.skin_only
+                    )
+                    small_fmask = (
+                        cv2.resize(
+                            fmask,
+                            (gray.shape[1], gray.shape[0]),
+                            interpolation=cv2.INTER_AREA,
+                        )
+                        if detected_faces
+                        else None
+                    )
+                    with self._lock:
+                        self._faces_detected = len(detected_faces)
+                        self._latest_face_mask_small = small_fmask
+                elif face_tracker is not None:
+                    face_tracker.reset()
+
                 with self._lock:
                     self._frame_size = (w, h)
                     self._history.append(gray)
@@ -822,6 +886,12 @@ class _CameraSession:
                             with self._lock:
                                 self._warning = str(error)
                             out = frame
+                        if cfg.face_mask and fmask is not None:
+                            out = _blend(frame, out, fmask[..., None])
+                            if cfg.face_overlay:
+                                out = draw_face_overlay(out, fmask)
+                            if cfg.side_by_side:
+                                out = np.hstack([frame, out])
                     elif cfg.side_by_side:
                         out = np.hstack([frame, frame])
 

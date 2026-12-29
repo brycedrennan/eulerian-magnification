@@ -5,6 +5,7 @@ from pathlib import Path
 try:
     from .api import PRESETS, Magnifier, find_frequencies, magnify, magnify_frames
     from .camera import magnify_camera
+    from .face import FaceTracker, face_mask
     from .io import read_video, write_video
     from .stabilize import stabilize_frames
 except ModuleNotFoundError as error:
@@ -17,7 +18,9 @@ except ModuleNotFoundError as error:
 
 __all__ = [
     "PRESETS",
+    "FaceTracker",
     "Magnifier",
+    "face_mask",
     "find_frequencies",
     "magnify",
     "magnify_camera",
