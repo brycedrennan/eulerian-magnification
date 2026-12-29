@@ -71,6 +71,7 @@ class _LiveConfig:
     face_mask: bool = False
     skin_only: bool = True
     face_overlay: bool = True
+    track_motion: bool = False
     paused: bool = False
     auto_tune: bool = True
     denoise: bool = True
@@ -147,6 +148,7 @@ class _CameraSession:
         self._history_times: deque[float] = deque(maxlen=_HISTORY_FRAMES)
         self._faces_detected = 0
         self._latest_face_mask_small: np.ndarray | None = None
+        self._skin_series: deque[tuple[float, float]] = deque(maxlen=_HISTORY_FRAMES)
 
         # Live spectrogram & auto-tuning state.
         self._spec_seq = 0
@@ -215,6 +217,7 @@ class _CameraSession:
                 "face_mask": c.face_mask,
                 "skin_only": c.skin_only,
                 "face_overlay": c.face_overlay,
+                "track_motion": c.track_motion,
                 "faces_detected": self._faces_detected,
                 "paused": c.paused,
                 "auto_tune": c.auto_tune,
@@ -371,6 +374,7 @@ class _CameraSession:
             new_face_mask = bool(patch.get("face_mask", c.face_mask))
             new_skin_only = bool(patch.get("skin_only", c.skin_only))
             new_face_overlay = bool(patch.get("face_overlay", c.face_overlay))
+            new_track_motion = bool(patch.get("track_motion", c.track_motion))
             face_changed = new_face_mask != c.face_mask or new_skin_only != c.skin_only
 
             c.mode = new_mode
@@ -390,6 +394,7 @@ class _CameraSession:
             c.face_mask = new_face_mask
             c.skin_only = new_skin_only
             c.face_overlay = new_face_overlay
+            c.track_motion = new_track_motion
             c.paused = bool(patch.get("paused", c.paused))
             c.auto_tune = new_auto
             c.denoise = new_denoise
@@ -397,6 +402,7 @@ class _CameraSession:
             if not new_face_mask:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
+                self._skin_series.clear()
             if not new_auto or region_changed or face_changed:
                 self._locked_hz = None
                 self._locked_peaks = []
@@ -404,6 +410,7 @@ class _CameraSession:
                 self._candidate_hits = 0
             if region_changed or face_changed:
                 self._spec_columns.clear()
+                self._skin_series.clear()
             self._error = None
             self._config_version += 1
         return self.state()
@@ -428,6 +435,7 @@ class _CameraSession:
         if name == "pulse":
             patch["face_mask"] = True
             patch["skin_only"] = True
+            patch["track_motion"] = True
         return self.update_config(patch)
 
     def set_recording(self, enabled: bool) -> dict[str, Any]:
@@ -455,7 +463,17 @@ class _CameraSession:
             region = self._config.region
             frame_size = self._frame_size
             face_on = self._config.face_mask
+            mode = self._config.mode
             face_mask_small = self._latest_face_mask_small
+            skin_series = list(self._skin_series)
+        # In face+color mode, use the tracked per-frame mean skin green channel (motion-invariant rPPG).
+        if face_on and mode == "color" and len(skin_series) >= 15:
+            elapsed_s = skin_series[-1][0] - skin_series[0][0]
+            if elapsed_s > 0:
+                fps_s = (len(skin_series) - 1) / elapsed_s
+                return [
+                    np.array([[val]], dtype=np.float32) for _, val in skin_series
+                ], fps_s
         if len(frames) < 10 or len(times) < 2:
             return None
         elapsed = times[-1] - times[0]
@@ -678,6 +696,7 @@ class _CameraSession:
         if cfg.mode == "color":
             options["level"] = cfg.level
             options["chroma_attenuation"] = cfg.chroma_attenuation
+            options["track_motion"] = cfg.track_motion
         else:
             options["sigma"] = max(cfg.sigma, 3.0) if cfg.denoise else cfg.sigma
             options["noise_floor"] = 0.015 if cfg.denoise else 0.0
@@ -841,9 +860,16 @@ class _CameraSession:
                         if detected_faces
                         else None
                     )
+                    skin_green: float | None = None
+                    if detected_faces:
+                        weights = fmask > 0.35
+                        if weights.any():
+                            skin_green = float(frame[..., 1][weights].mean())
                     with self._lock:
                         self._faces_detected = len(detected_faces)
                         self._latest_face_mask_small = small_fmask
+                        if skin_green is not None:
+                            self._skin_series.append((now, skin_green))
                 elif face_tracker is not None:
                     face_tracker.reset()
 

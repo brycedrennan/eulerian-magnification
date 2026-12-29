@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 
+import cv2
 import numpy as np
 import scipy.signal
 
@@ -56,6 +57,31 @@ class Bandpass:
             x = y
         return x
 
+    def warp(
+        self,
+        map_x: np.ndarray,
+        map_y: np.ndarray,
+        confidence: np.ndarray,
+        current: np.ndarray,
+    ) -> None:
+        """Advect temporal filter state along backward optical flow, resetting occluded pixels."""
+        if not self._state:
+            return
+        inv = 1.0 - confidence
+        for (z0_init, z1_init), z in zip(self._zi, self._state, strict=True):
+            w0 = cv2.remap(
+                z[0], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
+            w1 = cv2.remap(
+                z[1], map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
+            z[0] = (confidence * w0 + inv * (z0_init * current)).astype(
+                np.float32, copy=False
+            )
+            z[1] = (confidence * w1 + inv * (z1_init * current)).astype(
+                np.float32, copy=False
+            )
+
 
 class MultiBandpass:
     """Streaming multi-band filter: passes each disjoint (lo, hi) band and suppresses the rest."""
@@ -71,6 +97,16 @@ class MultiBandpass:
         for filt in self._filters[1:]:
             out = out + filt(x)
         return out
+
+    def warp(
+        self,
+        map_x: np.ndarray,
+        map_y: np.ndarray,
+        confidence: np.ndarray,
+        current: np.ndarray,
+    ) -> None:
+        for filt in self._filters:
+            filt.warp(map_x, map_y, confidence, current)
 
 
 def make_bandpass(

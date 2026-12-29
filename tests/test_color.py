@@ -42,3 +42,43 @@ def test_validates_color_arguments_eagerly():
         magnify_color([], FPS, 1, 20)
     with pytest.raises(ValueError, match="level must be non-negative"):
         magnify_color([], FPS, 0.5, 2.0, level=-1)
+
+
+def test_track_motion_reduces_ghosting_on_moving_pulsing_face():
+    """Advecting the filter along DIS optical flow cuts ghosting while keeping the pulse."""
+    h, w, n = 144, 192, 150
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    frames, centers = [], []
+    for t in range(n):
+        cx = 96.0 + 20.0 * np.sin(2 * np.pi * 0.6 * t / FPS)
+        cy = 72.0 + 8.0 * np.cos(2 * np.pi * 0.4 * t / FPS)
+        centers.append((cx, cy))
+        pulse = 3.0 * np.sin(2 * np.pi * 1.2 * t / FPS)
+        img = np.full((h, w, 3), (80, 90, 100), np.float32)
+        in_face = ((xx - cx) / 28.0) ** 2 + ((yy - cy) / 36.0) ** 2 <= 1.0
+        img[in_face] = (120.0, 150.0 + pulse, 200.0 - 0.5 * pulse)
+        frames.append(np.clip(img, 0, 255).round().astype(np.uint8))
+
+    plain = list(magnify_color(frames, FPS, 0.9, 1.5, amplification=30, level=3))
+    tracked = list(
+        magnify_color(
+            frames, FPS, 0.9, 1.5, amplification=30, level=3, track_motion=True
+        )
+    )
+
+    def metrics(out):
+        center_g, ghost = [], []
+        for f, orig, (cx, cy) in zip(out[75:], frames[75:], centers[75:], strict=True):
+            ix, iy = round(cx), round(cy)
+            center_g.append(float(f[iy - 8 : iy + 8, ix - 8 : ix + 8, 1].mean()))
+            bg = ((xx - cx) / 36.0) ** 2 + ((yy - cy) / 44.0) ** 2 > 1.0
+            ghost.append(float(np.abs(f[bg].astype(float) - orig[bg]).mean()))
+        sig = np.array(center_g) - np.mean(center_g)
+        t_arr = np.arange(len(sig)) / FPS
+        pulse_amp = 2 * abs(np.mean(sig * np.exp(-2j * np.pi * 1.2 * t_arr)))
+        return pulse_amp, float(np.mean(ghost))
+
+    _, ghost_plain = metrics(plain)
+    pulse_tracked, ghost_tracked = metrics(tracked)
+    assert ghost_tracked < 0.5 * ghost_plain
+    assert pulse_tracked > 30.0  # strong 1.2 Hz pulse preserved inside moving face

@@ -292,7 +292,7 @@ HTML = """<!doctype html>
     </div>
     <div class="hint">
       <span id="roi-hint">Drag on video to magnify one region. Double-click or Esc to clear.</span>
-      <span>Keys: Space pause · F face/skin · S side-by-side · A auto-tune · D denoise · R record</span>
+      <span>Keys: Space pause · F face/skin · T flow track · S side-by-side · A auto-tune · D denoise · R record</span>
     </div>
 
     <div class="spec-card">
@@ -397,9 +397,10 @@ HTML = """<!doctype html>
         <button id="skin-btn" class="toggle-btn">Skin only</button>
       </div>
       <div class="toggles" style="margin-top:6px">
+        <button id="flow-btn" class="toggle-btn" title="Advect color filter along dense optical flow to undo face motion">Flow track</button>
         <button id="outline-btn" class="toggle-btn">Show outline</button>
-        <span class="mono" id="face-status" style="display:flex;align-items:center;justify-content:center"></span>
       </div>
+      <div class="mono" id="face-status" style="margin-top:5px"></div>
     </div>
 
     <div>
@@ -578,10 +579,12 @@ function render(s) {
   $("denoise-btn").classList.toggle("active", s.denoise);
   $("face-btn").classList.toggle("active", s.face_mask);
   $("skin-btn").classList.toggle("active", s.face_mask && s.skin_only);
+  $("flow-btn").classList.toggle("active", s.mode === "color" && s.track_motion);
   $("outline-btn").classList.toggle("active", s.face_mask && s.face_overlay);
-  $("face-status").textContent = !s.face_mask
-    ? "Off"
-    : (s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "Searching…");
+  const parts = [];
+  if (s.face_mask) parts.push(s.faces_detected ? `${s.faces_detected} face${s.faces_detected > 1 ? "s" : ""}` : "searching for face…");
+  if (s.mode === "color" && s.track_motion) parts.push("optical-flow pixel tracking on");
+  $("face-status").textContent = parts.length ? parts.join(" · ") : "Off";
   $("side-btn").classList.toggle("active", s.side_by_side);
   $("stab-btn").classList.toggle("active", s.stabilize);
   $("pause-btn").classList.toggle("active", s.paused);
@@ -914,6 +917,11 @@ function bindControls() {
     specSeq = 0;
     updateConfig({ face_mask: true, skin_only: !state.skin_only }, true);
   });
+  $("flow-btn").addEventListener("click", () => {
+    if (!state) return;
+    const enable = !(state.mode === "color" && state.track_motion);
+    updateConfig(enable ? { mode: "color", track_motion: true } : { track_motion: false }, true);
+  });
   $("outline-btn").addEventListener("click", () => {
     if (!state) return;
     updateConfig({ face_mask: true, face_overlay: !state.face_overlay }, true);
@@ -988,6 +996,7 @@ function bindControls() {
     if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
     if (e.code === "Space") { e.preventDefault(); $("pause-btn").click(); }
     else if (e.key === "f" || e.key === "F") $("face-btn").click();
+    else if (e.key === "t" || e.key === "T") $("flow-btn").click();
     else if (e.key === "s" || e.key === "S") $("side-btn").click();
     else if (e.key === "a" || e.key === "A") $("auto-btn").click();
     else if (e.key === "d" || e.key === "D") $("denoise-btn").click();
