@@ -277,7 +277,7 @@ def camera(
     camera: Annotated[
         str | None,
         typer.Option(
-            help="Camera index (0, 1, ...) or RTSP/stream URL (default: built-in camera)."
+            help="Camera index (0, 1, ...) or RTSP/stream URL (default: pick in UI)."
         ),
     ] = None,
     output: Annotated[
@@ -325,6 +325,8 @@ def camera(
         parsed_cam: int | str | None = (
             int(camera) if camera is not None and camera.isdigit() else camera
         )
+        if parsed_cam is None:
+            extra["auto_start"] = False
         magnify_camera(
             resolved_freq,
             resolved_amp,

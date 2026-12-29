@@ -521,3 +521,94 @@ def test_rtsp_stream_url_redacts_credentials_and_reconnects(monkeypatch):
             _http_json(f"{url}api/stop", {})
         thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def test_idle_startup_reolink_discovery_connect_and_disconnect(monkeypatch):
+    from eulerian_magnification.reolink import ReolinkChannel
+
+    opened_sources: list[object] = []
+    cam = FakeCamera(frames=500, shape=(128, 128, 3))
+
+    def fake_capture(src):
+        opened_sources.append(src)
+        return cam
+
+    monkeypatch.setattr(cv2, "VideoCapture", fake_capture)
+    monkeypatch.setattr("time.perf_counter", lambda: cam.now)
+    monkeypatch.setattr("webbrowser.open", lambda _url: True)
+
+    secret_rtsp = "rtsp://admin:TopSecret@192.168.61.23:554/h265Preview_01_main"
+    monkeypatch.setattr(
+        "eulerian_magnification.camera.discover_reolink_cameras",
+        lambda host, user, pw: (
+            [
+                ReolinkChannel(
+                    channel=0,
+                    name="Nursery",
+                    online=True,
+                    model="RLC-810A",
+                    codec="h265",
+                    resolution="3840×2160",
+                    fps=20,
+                    rtsp_main=secret_rtsp,
+                    rtsp_sub="rtsp://admin:TopSecret@192.168.61.23:554/h264Preview_01_sub",
+                )
+            ],
+            True,
+        ),
+    )
+
+    ready = threading.Event()
+    url_holder: list[str] = []
+
+    def worker() -> None:
+        em.magnify_camera(
+            (0.4, 3.0),
+            auto_start=False,
+            open_browser=False,
+            on_ready=lambda u: (url_holder.append(u), ready.set()),
+        )
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5)
+    url = url_holder[0]
+    try:
+        # Idle startup never touches VideoCapture until user picks a camera.
+        _, st = _http_json(f"{url}api/state")
+        assert st["camera"] is None
+        assert st["camera_active"] is False
+        assert opened_sources == []
+
+        # Reolink discovery returns human camera names with zero passwords.
+        _, disc = _http_json(
+            f"{url}api/reolink/discover",
+            {"host": "192.168.61.23", "username": "admin", "password": "TopSecret"},
+        )
+        assert disc["rtsp_enabled"] is True
+        assert disc["channels"][0]["name"] == "Nursery"
+        assert "TopSecret" not in json.dumps(disc)
+
+        # Selecting the opaque Reolink ID connects to the real RTSP URL cleanly.
+        _, st = _http_json(
+            f"{url}api/config", {"camera": disc["channels"][0]["main_id"]}
+        )
+        assert st["camera_active"] is True
+        assert st["camera_label"] == "Nursery (Main)"
+        assert "TopSecret" not in json.dumps(st)
+        _wait_for_frames(url, 20)
+        assert opened_sources == [secret_rtsp]
+
+        # Disconnecting releases the camera cleanly and returns to idle.
+        _, st = _http_json(f"{url}api/config", {"camera": None})
+        assert st["camera"] is None
+        assert st["camera_active"] is False
+        deadline = time.monotonic() + 2
+        while not cam.released and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert cam.released
+    finally:
+        with suppress(Exception):
+            _http_json(f"{url}api/stop", {})
+        thread.join(timeout=5)
+    assert not thread.is_alive()

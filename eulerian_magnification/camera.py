@@ -42,6 +42,7 @@ from eulerian_magnification.baby import (
 from eulerian_magnification.face import FaceTracker, draw_face_overlay
 from eulerian_magnification.filters import Bandpass, merge_bands
 from eulerian_magnification.io import _writer
+from eulerian_magnification.reolink import discover_reolink_cameras
 from eulerian_magnification.signal import (
     cancel_background_exposure,
     harmonic_rank_peaks,
@@ -105,7 +106,7 @@ def _redact_source(source: CameraSource) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
-def _is_network_stream(source: CameraSource) -> bool:
+def _is_network_stream(source: CameraSource | None) -> bool:
     return isinstance(source, str) and "://" in source
 
 
@@ -127,9 +128,11 @@ def _open_capture(source: CameraSource) -> cv2.VideoCapture:
     return cap
 
 
-def _stream_nominal_fps(cap: cv2.VideoCapture, source: CameraSource) -> float | None:
+def _stream_nominal_fps(
+    cap: cv2.VideoCapture | None, source: CameraSource | None
+) -> float | None:
     """Return nominal FPS reported by a network stream when sane, preventing TCP burst resets."""
-    if not _is_network_stream(source):
+    if cap is None or source is None or not _is_network_stream(source):
         return None
     with suppress(cv2.error, AttributeError, TypeError, ValueError):
         fps = float(cap.get(cv2.CAP_PROP_FPS))
@@ -199,7 +202,7 @@ class _LiveConfig:
     auto_tune: bool = True
     denoise: bool = True
     auto_range: tuple[float, float] = (0.15, 6.0)
-    camera: CameraSource = 0
+    camera: CameraSource | None = 0
     max_width: int = _MAX_WIDTH
 
     def active_bands(self) -> list[tuple[float, float]]:
@@ -245,11 +248,11 @@ class _CameraSession:
 
     def __init__(
         self,
-        capture: cv2.VideoCapture,
+        capture: cv2.VideoCapture | None,
         config: _LiveConfig,
         output: Path | None = None,
     ) -> None:
-        self._capture = capture
+        self._capture: cv2.VideoCapture | None = capture
         self._config = config
         self._config_version = 1
         self._lock = threading.Lock()
@@ -309,6 +312,10 @@ class _CameraSession:
 
         self._default_output = output
         self._cameras = _list_cameras()
+        self._camera_label: str | None = None
+        self._reolink_channels: list[dict[str, Any]] = []
+        self._reolink_urls: dict[str, tuple[str, str]] = {}
+        self._reolink_rtsp_enabled = True
         self._want_recording = output is not None
         self._recording_path: Path | None = output
         self._recorder: _LiveRecorder | None = None
@@ -384,10 +391,16 @@ class _CameraSession:
                 "snr": round(self._snr, 1),
                 "motion_artifact": self._motion_artifact,
                 "peaks": list(self._peaks),
-                "camera": c.camera
-                if isinstance(c.camera, int)
-                else _redact_source(c.camera),
+                "camera": None
+                if c.camera is None
+                else (
+                    c.camera if isinstance(c.camera, int) else _redact_source(c.camera)
+                ),
+                "camera_active": c.camera is not None,
+                "camera_label": self._camera_label,
                 "cameras": self._cameras,
+                "reolink_channels": list(self._reolink_channels),
+                "reolink_rtsp_enabled": self._reolink_rtsp_enabled,
                 "max_width": c.max_width,
                 "fps": round(self._fps, 2) if self._fps > 0 else None,
                 "frame_size": list(self._frame_size) if self._frame_size else None,
@@ -525,9 +538,18 @@ class _CameraSession:
                     new_region = _validate_region(box, shape)
                 region_changed = new_region != c.region
 
-            new_camera = (
-                _parse_camera_source(patch["camera"]) if "camera" in patch else c.camera
-            )
+            new_camera = c.camera
+            new_camera_label = self._camera_label
+            if "camera" in patch:
+                raw_cam = patch["camera"]
+                if raw_cam is None:
+                    new_camera = None
+                    new_camera_label = None
+                elif isinstance(raw_cam, str) and raw_cam in self._reolink_urls:
+                    new_camera, new_camera_label = self._reolink_urls[raw_cam]
+                else:
+                    new_camera = _parse_camera_source(raw_cam)
+                    new_camera_label = None
 
             new_auto = (
                 bool(patch["auto_tune"])
@@ -632,6 +654,7 @@ class _CameraSession:
             c.auto_tune = new_auto
             c.denoise = new_denoise
             c.camera = new_camera
+            self._camera_label = new_camera_label
             if not new_face_mask:
                 self._faces_detected = 0
                 self._latest_face_mask_small = None
@@ -723,6 +746,23 @@ class _CameraSession:
             patch["baby_track"] = False
             patch["zoom_roi"] = False
         return self.update_config(patch)
+
+    def discover_reolink(
+        self, host: str, username: str = "admin", password: str = ""
+    ) -> dict[str, Any]:
+        """Query a Reolink NVR/camera and store its RTSP URLs server-side by opaque ID."""
+        channels, rtsp_enabled = discover_reolink_cameras(host, username, password)
+        urls: dict[str, tuple[str, str]] = {}
+        public: list[dict[str, Any]] = []
+        for ch in channels:
+            urls[f"reolink:{ch.channel}:main"] = (ch.rtsp_main, f"{ch.name} (Main)")
+            urls[f"reolink:{ch.channel}:sub"] = (ch.rtsp_sub, f"{ch.name} (Sub)")
+            public.append(ch.public_dict(rtsp_enabled=rtsp_enabled))
+        with self._lock:
+            self._reolink_urls = urls
+            self._reolink_channels = public
+            self._reolink_rtsp_enabled = rtsp_enabled
+        return {"channels": public, "rtsp_enabled": rtsp_enabled}
 
     def set_recording(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
@@ -1177,7 +1217,8 @@ class _CameraSession:
             with self._lock:
                 self._error = f"can't open camera {_redact_source(source)}"
             return False
-        self._capture.release()
+        if self._capture is not None:
+            self._capture.release()
         self._capture = new_cap
         return True
 
@@ -1189,7 +1230,9 @@ class _CameraSession:
         for delay in _RECONNECT_DELAYS:
             if self._stop_event.wait(delay):
                 return None
-            self._capture.release()
+            if self._capture is not None:
+                self._capture.release()
+                self._capture = None
             new_cap = _open_capture(source)
             if new_cap.isOpened():
                 ok, frame = new_cap.read()
@@ -1279,7 +1322,9 @@ class _CameraSession:
         built_fps = 0.0
         nominal_fps = _stream_nominal_fps(self._capture, active_camera)
         timestamps: deque[float] = deque(
-            maxlen=120 if _is_network_stream(active_camera) else 30
+            maxlen=120
+            if (active_camera is not None and _is_network_stream(active_camera))
+            else 30
         )
         warmup = 0
         prev_gray: np.ndarray | None = None
@@ -1294,11 +1339,60 @@ class _CameraSession:
                     version = self._config_version
                     cfg = _LiveConfig(**self._config.__dict__)
 
+                if target_cam is None:
+                    if self._capture is not None:
+                        self._capture.release()
+                        self._capture = None
+                    if active_camera is not None:
+                        active_camera = None
+                        nominal_fps = None
+                        warmup = 0
+                        timestamps.clear()
+                        mag = None
+                        breath_mag = None
+                        prev_gray = None
+                        prev_face_center = None
+                        locked_baby_zoom = None
+                        if face_tracker is not None:
+                            face_tracker.reset()
+                        if baby_tracker is not None:
+                            baby_tracker.reset()
+                        if self._recorder is not None:
+                            with suppress(OSError):
+                                self._recorder.close()
+                            self._recorder = None
+                        with self._lock:
+                            self._want_recording = False
+                            self._fps = 0.0
+                            self._frame_size = None
+                            self._history.clear()
+                            self._history_times.clear()
+                            self._baby_history.clear()
+                            self._spec_columns.clear()
+                            self._wave_samples.clear()
+                            self._skin_rgb_series.clear()
+                            self._hotspot_map = None
+                            self._locked_hz = None
+                            self._locked_peaks = []
+                            self._breath_hz = None
+                            self._faces_detected = 0
+                            self._baby_detected = False
+                            self._breathing_spot_locked = False
+                            self._zoom_factor = 1.0
+                            self._dark_hint = None
+                            self._warning = None
+                        with self._frame_cond:
+                            self._jpeg = None
+                            self._frame_seq += 1
+                            self._frame_cond.notify_all()
+                    time.sleep(0.05)
+                    continue
+
                 if paused:
                     time.sleep(0.03)
                     continue
 
-                if target_cam != active_camera:
+                if target_cam != active_camera or self._capture is None:
                     if self._switch_camera(target_cam):
                         active_camera = target_cam
                         nominal_fps = _stream_nominal_fps(self._capture, active_camera)
@@ -1311,6 +1405,8 @@ class _CameraSession:
                         prev_gray = None
                         prev_face_center = None
                         locked_baby_zoom = None
+                        if face_tracker is not None:
+                            face_tracker.reset()
                         if baby_tracker is not None:
                             baby_tracker.reset()
                         with self._lock:
@@ -1327,7 +1423,12 @@ class _CameraSession:
                     else:
                         with self._lock:
                             self._config.camera = active_camera
+                        if self._capture is None:
+                            time.sleep(0.05)
+                            continue
 
+                assert self._capture is not None
+                assert active_camera is not None
                 ok, raw_frame = self._capture.read()
                 if not ok:
                     if _is_network_stream(active_camera):
@@ -1698,7 +1799,9 @@ class _CameraSession:
                 with suppress(OSError):
                     self._recorder.close()
                 self._recorder = None
-            self._capture.release()
+            if self._capture is not None:
+                self._capture.release()
+                self._capture = None
             with self._frame_cond:
                 self._frame_cond.notify_all()
 
@@ -1790,6 +1893,14 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                     self._send_json(session.apply_preset(str(body.get("name", ""))))
                 elif path == "/api/detect":
                     self._send_json({"peaks": session.detect_frequencies()})
+                elif path == "/api/reolink/discover":
+                    self._send_json(
+                        session.discover_reolink(
+                            str(body.get("host", "")),
+                            str(body.get("username", "admin")),
+                            str(body.get("password", "")),
+                        )
+                    )
                 elif path == "/api/record":
                     self._send_json(session.set_recording(bool(body.get("recording"))))
                 elif path == "/api/stop":
@@ -1797,7 +1908,14 @@ def _make_handler(session: _CameraSession) -> type[BaseHTTPRequestHandler]:
                     threading.Thread(target=session.stop, daemon=True).start()
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                PermissionError,
+                OSError,
+                json.JSONDecodeError,
+            ) as error:
                 self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
 
     return Handler
@@ -1886,6 +2004,7 @@ def magnify_camera(
     mode: Mode = "motion",
     *,
     camera: CameraSource | None = None,
+    auto_start: bool = True,
     output: str | Path | None = None,
     max_width: int = _MAX_WIDTH,
     port: int = 0,
@@ -1900,9 +2019,10 @@ def magnify_camera(
 
     Works on macOS, Windows, and Linux — including with `opencv-python-headless`.
     Pass a local camera index (`0`, `1`, ...) or a network stream URL such as a Reolink
-    RTSP feed (`rtsp://user:pass@192.168.1.x:554/h264Preview_01_main`). When `camera` is
-    None, prefers the built-in camera (skipping iPhone Continuity Camera on macOS).
-    Returns frames processed.
+    RTSP feed (`rtsp://user:pass@192.168.1.x:554/h264Preview_01_main`). Set
+    `auto_start=False` (default in the CLI when `--camera` is omitted) to open the UI
+    idle without turning on any camera until the user picks a local, Reolink, or RTSP
+    source. Returns frames processed.
     """
     if not 0 < freq[0] < freq[1]:
         raise ValueError(
@@ -1920,9 +2040,13 @@ def magnify_camera(
         if out_path.is_dir() or not out_path.parent.is_dir():
             raise OSError(f"can't write video: {out_path}")
 
-    resolved_camera: CameraSource = (
-        default_camera() if camera is None else _parse_camera_source(camera)
-    )
+    resolved_camera: CameraSource | None
+    if camera is None and not auto_start:
+        resolved_camera = None
+    else:
+        resolved_camera = (
+            default_camera() if camera is None else _parse_camera_source(camera)
+        )
 
     default_amp = 50.0 if mode == "color" else 20.0
     config = _LiveConfig(
@@ -1954,19 +2078,21 @@ def magnify_camera(
         max_width=max_width,
     )
 
-    capture = _open_capture(resolved_camera)
-    if not capture.isOpened():
-        capture.release()
-        label = _redact_source(resolved_camera)
-        if _is_network_stream(resolved_camera):
+    capture: cv2.VideoCapture | None = None
+    if resolved_camera is not None:
+        capture = _open_capture(resolved_camera)
+        if not capture.isOpened():
+            capture.release()
+            label = _redact_source(resolved_camera)
+            if _is_network_stream(resolved_camera):
+                raise OSError(
+                    f"can't open stream {label}: check the URL, password, network reachability, "
+                    "and that RTSP is enabled on the camera"
+                )
             raise OSError(
-                f"can't open stream {label}: check the URL, password, network reachability, "
-                "and that RTSP is enabled on the camera"
+                f"can't open camera {label}: check that it is connected, not in use, "
+                "and that this program is allowed to use it"
             )
-        raise OSError(
-            f"can't open camera {label}: check that it is connected, not in use, "
-            "and that this program is allowed to use it"
-        )
 
     session = _CameraSession(capture, config, output=out_path)
     server = ThreadingHTTPServer(("127.0.0.1", port), _make_handler(session))

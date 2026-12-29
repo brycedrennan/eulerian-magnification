@@ -425,13 +425,91 @@ HTML = """<!doctype html>
     z-index: 20;
   }
   .overlay-closed.show { display: flex; }
+  /* Idle camera & Reolink source picker */
+  .picker {
+    width: 100%;
+    max-width: 720px;
+    padding: 22px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    cursor: default;
+    user-select: text;
+  }
+  .picker h2 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .picker-sub { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .picker-group {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .picker-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .picker-input {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    flex: 1 1 140px;
+    min-width: 110px;
+  }
+  .picker-input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .cam-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 8px;
+  }
+  .cam-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    text-align: left;
+  }
+  .cam-card.clickable { cursor: pointer; transition: border-color 0.12s, background 0.12s; }
+  .cam-card.clickable:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+  .cam-card.offline { opacity: 0.45; }
+  .cam-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .cam-meta {
+    font: 11px ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted);
+  }
+  .cam-actions { display: flex; gap: 6px; margin-top: 2px; }
+  .cam-actions button { padding: 4px 8px; font-size: 12px; }
+  .dot-online { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .dot-offline { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); display: inline-block; }
 </style>
 </head>
 <body>
 <header>
   <div class="brand">
     <span>Eulerian Magnification</span>
-    <span class="pill live" id="fps-pill">-- fps</span>
+    <span class="pill live" id="fps-pill">idle</span>
     <span class="pill" id="band-pill">--</span>
     <span class="pill rec" id="rec-pill" style="display:none">REC</span>
   </div>
@@ -442,6 +520,7 @@ HTML = """<!doctype html>
       <input id="cam-idx" type="number" min="0" max="16" step="1" style="width:54px">
       <button id="cam-apply">Switch</button>
     </label>
+    <button id="stop-cam-btn" style="display:none" title="Disconnect camera and return to source picker">Stop camera</button>
     <button id="stream-toggle" title="Connect to an RTSP / Reolink IP camera URL">RTSP…</button>
     <span id="stream-box" style="display:none;align-items:center;gap:6px">
       <input id="stream-url" type="text" placeholder="rtsp://admin:pass@192.168.1.x:554/h264Preview_01_main" style="width:290px;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font:12px ui-monospace, SFMono-Regular, Menlo, monospace">
@@ -456,8 +535,40 @@ HTML = """<!doctype html>
   <div class="stage-wrap">
     <div id="banner" class="banner"></div>
     <div id="stage" class="stage">
-      <img id="feed" src="/stream" alt="Live camera stream" draggable="false">
-      <div id="hero-hud" class="hero-hud">
+      <div id="picker" class="picker" style="display:none">
+        <div>
+          <h2>Select a camera to start</h2>
+          <p class="picker-sub">No camera is running yet. Pick a local webcam, discover your Reolink NVR cameras by name, or paste an RTSP URL.</p>
+        </div>
+
+        <div class="picker-group">
+          <div class="section-title" style="margin:0">Reolink NVR / IP Camera</div>
+          <div class="picker-row">
+            <input id="reolink-host" class="picker-input mono" type="text" placeholder="NVR IP or URL (e.g. 192.168.61.23)">
+            <input id="reolink-user" class="picker-input" type="text" value="admin" placeholder="Username" style="max-width:120px">
+            <input id="reolink-pass" class="picker-input" type="password" placeholder="Password" style="max-width:150px">
+            <button id="reolink-find">Find cameras</button>
+          </div>
+          <div id="reolink-status" class="mono"></div>
+          <div id="reolink-list" class="cam-grid"></div>
+        </div>
+
+        <div class="picker-group">
+          <div class="section-title" style="margin:0">Local Cameras</div>
+          <div id="local-cam-list" class="cam-grid"></div>
+        </div>
+
+        <div class="picker-group">
+          <div class="section-title" style="margin:0">Direct RTSP / Video Stream</div>
+          <div class="picker-row">
+            <input id="picker-rtsp" class="picker-input mono" type="text" placeholder="rtsp://admin:pass@192.168.1.x:554/h264Preview_01_main">
+            <button id="picker-rtsp-go">Connect</button>
+          </div>
+        </div>
+      </div>
+
+      <img id="feed" src="" alt="Live camera stream" draggable="false" style="display:none">
+      <div id="hero-hud" class="hero-hud" style="display:none">
         <div id="hero-metrics" class="hero-metrics">
           <div class="hero-metric">
             <span id="beat-dot" class="beat-dot"></span>
@@ -819,11 +930,112 @@ function renderPeaks(peaks) {
   }
 }
 
+function connectCameraSource(source) {
+  specCols = [];
+  specSeq = 0;
+  waveSamples = [];
+  waveSeq = 0;
+  updateConfig({ camera: source }, true);
+}
+
+function renderPicker(s) {
+  const picker = $("picker");
+  const feed = $("feed");
+  const hud = $("hero-hud");
+  const stopBtn = $("stop-cam-btn");
+  const active = Boolean(s.camera_active);
+
+  picker.style.display = active ? "none" : "flex";
+  feed.style.display = active ? "block" : "none";
+  hud.style.display = active ? "flex" : "none";
+  stopBtn.style.display = active ? "" : "none";
+  $("stage").style.cursor = active ? "crosshair" : "default";
+
+  if (active && !feed.dataset.streaming) {
+    feed.src = "/stream?t=" + Date.now();
+    feed.dataset.streaming = "1";
+  } else if (!active && feed.dataset.streaming) {
+    feed.src = "";
+    delete feed.dataset.streaming;
+  }
+
+  // Local camera buttons inside picker.
+  const localBox = $("local-cam-list");
+  const cams = s.cameras && s.cameras.length
+    ? s.cameras
+    : [{ index: 0, name: "Default camera (index 0)" }, { index: 1, name: "Camera 1" }];
+  const lKey = cams.map((c) => `${c.index}:${c.name}`).join("|");
+  if (localBox.dataset.key !== lKey) {
+    localBox.innerHTML = "";
+    for (const c of cams) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "cam-card clickable";
+      card.innerHTML = `<div class="cam-card-head"><span>${c.name}</span><span class="cam-meta">#${c.index}</span></div>`;
+      card.addEventListener("click", () => connectCameraSource(c.index));
+      localBox.appendChild(card);
+    }
+    localBox.dataset.key = lKey;
+  }
+
+  // Discovered Reolink cameras inside picker.
+  const rBox = $("reolink-list");
+  const rList = s.reolink_channels || [];
+  const rKey = JSON.stringify(rList) + "|" + String(s.reolink_rtsp_enabled);
+  if (rBox.dataset.key !== rKey) {
+    rBox.innerHTML = "";
+    for (const ch of rList) {
+      const card = document.createElement("div");
+      card.className = "cam-card" + (ch.online ? "" : " offline");
+      const metaParts = [`Ch ${ch.channel_num}`];
+      if (ch.model) metaParts.push(ch.model);
+      if (ch.resolution) metaParts.push(ch.resolution);
+      if (ch.fps) metaParts.push(`${ch.fps}fps`);
+      if (ch.codec) metaParts.push(ch.codec.toUpperCase());
+
+      const head = document.createElement("div");
+      head.className = "cam-card-head";
+      const title = document.createElement("span");
+      title.textContent = ch.name;
+      const dot = document.createElement("span");
+      dot.className = ch.online ? "dot-online" : "dot-offline";
+      dot.title = ch.online ? "Online" : "Offline";
+      head.append(title, dot);
+
+      const meta = document.createElement("div");
+      meta.className = "cam-meta";
+      meta.textContent = metaParts.join(" · ");
+
+      card.append(head, meta);
+      if (ch.online) {
+        const actions = document.createElement("div");
+        actions.className = "cam-actions";
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "active";
+        mainBtn.textContent = "Connect (Main)";
+        mainBtn.addEventListener("click", () => connectCameraSource(ch.main_id));
+        const subBtn = document.createElement("button");
+        subBtn.type = "button";
+        subBtn.textContent = "Sub";
+        subBtn.title = "Lower-resolution fluent stream";
+        subBtn.addEventListener("click", () => connectCameraSource(ch.sub_id));
+        actions.append(mainBtn, subBtn);
+        card.append(actions);
+      }
+      rBox.appendChild(card);
+    }
+    rBox.dataset.key = rKey;
+  }
+}
+
 function render(s) {
   state = s;
   const nyq = s.fps ? Math.max(1, +(s.fps / 2 - 0.1).toFixed(2)) : 14.5;
   const bands = s.bands && s.bands.length ? s.bands : [s.freq];
-  $("fps-pill").textContent = s.fps ? `${s.fps.toFixed(1)} fps` : "calibrating…";
+  $("fps-pill").textContent = !s.camera_active
+    ? "idle"
+    : (s.fps ? `${s.fps.toFixed(1)} fps` : "connecting…");
   $("band-pill").textContent = s.vitals
     ? `vitals · pulse + breath`
     : (bands.length > 1
@@ -928,38 +1140,61 @@ function render(s) {
 
   const isStream = typeof s.camera === "string";
   $("stream-toggle").classList.toggle("active", isStream);
-  $("stream-toggle").textContent = isStream ? "RTSP ●" : "RTSP…";
+  $("stream-toggle").textContent = isStream ? (s.camera_label || "RTSP ●") : "RTSP…";
   if (isStream) $("stream-toggle").title = s.camera;
 
-  if (s.cameras && s.cameras.length) {
+  const rOnline = (s.reolink_channels || []).filter((c) => c.online);
+  if ((s.cameras && s.cameras.length) || rOnline.length) {
     const sel = $("cam-select");
-    const key = s.cameras.map((c) => `${c.index}:${c.name}`).join("|") + (isStream ? `|stream:${s.camera}` : "");
+    const key = (s.cameras || []).map((c) => `${c.index}:${c.name}`).join("|")
+      + "|r:" + rOnline.map((c) => `${c.main_id}:${c.name}`).join("|")
+      + (isStream ? `|stream:${s.camera}:${s.camera_label || ""}` : "")
+      + (s.camera === null ? "|none" : "");
     if (sel.dataset.key !== key) {
       sel.innerHTML = "";
-      for (const c of s.cameras) {
+      const noneOpt = document.createElement("option");
+      noneOpt.value = "__none__";
+      noneOpt.textContent = "— Select camera —";
+      sel.appendChild(noneOpt);
+      for (const c of (s.cameras || [])) {
         const opt = document.createElement("option");
         opt.value = String(c.index);
         opt.textContent = `[${c.index}] ${c.name}`;
         sel.appendChild(opt);
       }
-      if (isStream) {
+      for (const ch of rOnline) {
+        const opt = document.createElement("option");
+        opt.value = ch.main_id;
+        opt.textContent = `Reolink · ${ch.name}`;
+        sel.appendChild(opt);
+      }
+      if (isStream && !rOnline.some((ch) => s.camera_label === `${ch.name} (Main)`)) {
         const opt = document.createElement("option");
         opt.value = "__stream__";
-        opt.textContent = s.camera.length > 36 ? s.camera.slice(0, 35) + "…" : s.camera;
+        opt.textContent = s.camera_label || (s.camera.length > 36 ? s.camera.slice(0, 35) + "…" : s.camera);
         sel.appendChild(opt);
       }
       sel.dataset.key = key;
     }
     sel.style.display = "";
-    sel.value = isStream ? "__stream__" : String(s.camera);
+    if (s.camera === null) {
+      sel.value = "__none__";
+    } else if (isStream) {
+      const matched = rOnline.find((ch) => s.camera_label === `${ch.name} (Main)`);
+      sel.value = matched ? matched.main_id : "__stream__";
+    } else {
+      sel.value = String(s.camera);
+    }
     $("cam-idx").style.display = "none";
     $("cam-apply").style.display = "none";
   } else {
     $("cam-select").style.display = "none";
     $("cam-idx").style.display = "";
     $("cam-apply").style.display = "";
-    if (!isStream && document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
+    if (!isStream && s.camera !== null && document.activeElement !== $("cam-idx")) $("cam-idx").value = s.camera;
   }
+
+  renderPicker(s);
 
   $("roi-hint").textContent = s.split_pos !== null
     ? "Drag the center handle left/right to wipe between Raw and Magnified."
@@ -1485,25 +1720,22 @@ function bindControls() {
   $("cam-select").addEventListener("change", () => {
     const raw = $("cam-select").value;
     if (raw === "__stream__") return;
-    const idx = parseInt(raw, 10);
-    if (Number.isFinite(idx) && idx >= 0) {
-      specCols = [];
-      specSeq = 0;
-      waveSamples = [];
-      waveSeq = 0;
-      updateConfig({ camera: idx }, true);
+    if (raw === "__none__") {
+      connectCameraSource(null);
+      return;
     }
+    if (raw.startsWith("reolink:")) {
+      connectCameraSource(raw);
+      return;
+    }
+    const idx = parseInt(raw, 10);
+    if (Number.isFinite(idx) && idx >= 0) connectCameraSource(idx);
   });
   $("cam-apply").addEventListener("click", () => {
     const idx = parseInt($("cam-idx").value, 10);
-    if (Number.isFinite(idx) && idx >= 0) {
-      specCols = [];
-      specSeq = 0;
-      waveSamples = [];
-      waveSeq = 0;
-      updateConfig({ camera: idx }, true);
-    }
+    if (Number.isFinite(idx) && idx >= 0) connectCameraSource(idx);
   });
+  $("stop-cam-btn").addEventListener("click", () => connectCameraSource(null));
   $("stream-toggle").addEventListener("click", () => {
     const box = $("stream-box");
     const show = box.style.display === "none";
@@ -1513,18 +1745,72 @@ function bindControls() {
   const connectStream = () => {
     const url = $("stream-url").value.trim();
     if (!url) return;
-    specCols = [];
-    specSeq = 0;
-    waveSamples = [];
-    waveSeq = 0;
     $("stream-url").value = "";
     $("stream-box").style.display = "none";
-    updateConfig({ camera: url }, true);
+    connectCameraSource(url);
   };
   $("stream-connect").addEventListener("click", connectStream);
   $("stream-url").addEventListener("keydown", (e) => {
     if (e.key === "Enter") connectStream();
     if (e.key === "Escape") $("stream-box").style.display = "none";
+  });
+
+  // Restore last Reolink host & username (never password) for convenience.
+  try {
+    const savedHost = localStorage.getItem("eulerian_reolink_host");
+    const savedUser = localStorage.getItem("eulerian_reolink_user");
+    if (savedHost) $("reolink-host").value = savedHost;
+    if (savedUser) $("reolink-user").value = savedUser;
+  } catch (_) {}
+
+  const findReolink = async () => {
+    const host = $("reolink-host").value.trim();
+    const username = $("reolink-user").value.trim() || "admin";
+    const password = $("reolink-pass").value;
+    if (!host) {
+      $("reolink-status").textContent = "Enter your Reolink NVR or camera IP address.";
+      return;
+    }
+    try {
+      localStorage.setItem("eulerian_reolink_host", host);
+      localStorage.setItem("eulerian_reolink_user", username);
+    } catch (_) {}
+    const btn = $("reolink-find");
+    btn.disabled = true;
+    $("reolink-status").textContent = "Querying Reolink…";
+    try {
+      const res = await api("/api/reolink/discover", { host, username, password });
+      const online = (res.channels || []).filter((c) => c.online).length;
+      if (res.rtsp_enabled === false) {
+        $("reolink-status").textContent =
+          `Found ${res.channels.length} camera(s), but RTSP is disabled on this Reolink — enable it under Settings → Network → Advanced → Server Settings → RTSP.`;
+      } else {
+        $("reolink-status").textContent =
+          `Found ${res.channels.length} camera(s) (${online} online). Click one below to start.`;
+      }
+      render(await api("/api/state"));
+    } catch (e) {
+      $("reolink-status").textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $("reolink-find").addEventListener("click", findReolink);
+  [$("reolink-host"), $("reolink-user"), $("reolink-pass")].forEach((el) => {
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") findReolink();
+    });
+  });
+
+  const connectPickerRtsp = () => {
+    const url = $("picker-rtsp").value.trim();
+    if (!url) return;
+    $("picker-rtsp").value = "";
+    connectCameraSource(url);
+  };
+  $("picker-rtsp-go").addEventListener("click", connectPickerRtsp);
+  $("picker-rtsp").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") connectPickerRtsp();
   });
 
   $("record-btn").addEventListener("click", async () => {

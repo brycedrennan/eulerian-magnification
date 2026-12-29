@@ -109,14 +109,19 @@ def test_camera_options(monkeypatch):
         (((1, 2), 9, "color"), {"side_by_side": True, "stabilize": True, "camera": 1})
     ]
 
-    # Zero-arg `camera` works with sensible defaults.
+    # Zero-arg `camera` starts idle (does not open any camera until picked in UI).
     calls.clear()
     res = runner.invoke(app, ["camera"])
     assert res.exit_code == 0
     assert calls == [
         (
             ((0.4, 3.0), None, "motion"),
-            {"side_by_side": False, "stabilize": False, "camera": None},
+            {
+                "side_by_side": False,
+                "stabilize": False,
+                "camera": None,
+                "auto_start": False,
+            },
         )
     ]
 
@@ -311,6 +316,7 @@ def test_cli_frequencies_fps_and_camera_extra_options(tmp_path, monkeypatch):
                 "port": 8765,
                 "open_browser": False,
                 "preset": "pulse",
+                "auto_start": False,
             },
         )
     ]
